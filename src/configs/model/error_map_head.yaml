@@ -1,0 +1,40 @@
+# Error-map head (model/error_map_head.py): per pixel right / FP / FN of the U-Net mask (the
+# impossible class masked by the U-Net's own mask), used directly as corrected segmentation.
+# Same swivels / hook placement as the score predictor and the FP/FN heads.
+name: 'None'
+num_classes: 2
+swivels: 'first-embedding-last'
+hook_placement: 'pre'
+
+# decoder: residual blocks at the coarsest (fused, 96^2) level and at every finer level
+coarse_blocks: 4
+fine_blocks: 2
+min_channels: 16
+
+lr: 0.0000316
+patience: 20
+lr_monitor: val_loss           # as the score predictor (val_loss | val_loss_clean)
+
+# loss = weighted CE + dice_weight * (1 - softDice(g_hat, g))
+# weights: sqrt of the inverse error frequency in its region (3T->1.5T clean training images:
+# FP 7.5 % of the pixels inside M, FN 0.19 % of the pixels outside M)
+ce_weight_fp: 3.5
+ce_weight_fn: 23.0
+dice_weight: 1.0               # variant A: 1.0 | variant B: 0.0 (threshold chosen on val)
+
+# adversary: gt_frac with the head's directions (see model/fpfn_head.py, GtFracSearchMixin)
+perturbations: predictor       # none | predictor
+adversarial_skip_epochs: 40
+adversarial_warmup_epochs: 30
+adv_frac_fp: 0.05
+adv_frac_fn: 0.05
+adv_min_pixels: 20
+adv_search_step: 0.25
+adv_search_growth: 1.25
+adv_search_max_steps: 18
+adv_overshoot_cap: 0.0         # >0: stop an image once dFP or dFN exceeds cap x budget (0 = off)
+
+# only used for the checkpoint file name (get_score_prediction_module_trainer)
+loss_fn: errmap
+predictor_parameter: location
+likelihood: ce
