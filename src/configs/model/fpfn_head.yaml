@@ -22,7 +22,17 @@ adv_controller_gain: 0.1
 adv_fn_weight: 1.0             # a in the adversarial direction log(1 + FP_hat + a * FN_hat)
 # joint: one adversary along log(1 + FP_hat + a * FN_hat) on all B clean images
 # split: B/2 along log(1 + FP_hat), B/2 along log(1 + FN_hat), one Dice-drop controller each
+# gt_frac: per-image error budget (meeting 2026-11-22) -- every image along a*d_fp + b*d_fn
+#          (head directions +d log(1+FP_hat), +d log(1+FN_hat)), a / b searched per image until
+#          the hard mask gained adv_frac_fp*|G| FP and adv_frac_fn*|G| FN (netto); no controller
 adv_mode: joint
+adv_frac_fp: 0.05
+adv_frac_fn: 0.05
+adv_min_pixels: 20             # budget floor per count (pixels), for very small prostates
+adv_search_step: 0.25          # first length of a / b (L2 norm in input space; old Dice-0.1 steps: ~4.5)
+adv_search_growth: 1.25        # a / b grow x1.25 while short of the budget (1 = linear increments)
+adv_search_max_steps: 18       # max growth steps = U-Net forward passes per step (0.25*1.25^17 ~ 11)
+adv_overshoot_cap: 0.0         # >0: stop an image once dFP or dFN exceeds cap x budget (0 = off)
 # second adversary in the TTA direction: steps that LOWER the predicted error, trained on with
 # their true counts; step size controlled on the predicted log(1 + FP_hat + a * FN_hat) drop
 adv_down: false

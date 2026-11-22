@@ -17,6 +17,9 @@ set -euo pipefail
 #   ADV_TARGET_DICE_DROP  target drop of the true hard Dice per adversarial step (default 0.1)
 #   COUNT_TARGET      hard (thresholded mask, default) | soft (probabilities)
 #   ADV_MODE          joint (one adversary on log(1+FP+FN), default) | split (B/2 FP + B/2 FN adversary)
+#                     | gt_frac (per image +ADV_FRAC_FP*|G| FP and +ADV_FRAC_FN*|G| FN, head directions)
+#   ADV_FRAC_FP / ADV_FRAC_FN  gt_frac budgets (default 0.05 / 0.05)
+#   ADV_MIN_PIXELS, ADV_SEARCH_STEP, ADV_SEARCH_GROWTH, ADV_SEARCH_MAX_STEPS  gt_frac search (default 20 / 0.25 / 1.25 / 18)
 #   ADV_DOWN          True: second adversary in the TTA direction (lowers the predicted error)
 #   ADV_DOWN_TARGET_LOG_DROP  its target drop of the predicted log(1+FP+FN) per step (default 0.5)
 #   COUNT_OUTPUT      both (default) | fp | fn: separate FP / FN heads (loss + adversary on one count)
@@ -37,6 +40,13 @@ ADVERSARIAL_WARMUP_EPOCHS=${ADVERSARIAL_WARMUP_EPOCHS:-30}
 ADV_TARGET_DICE_DROP=${ADV_TARGET_DICE_DROP:-0.1}
 COUNT_TARGET=${COUNT_TARGET:-hard}
 ADV_MODE=${ADV_MODE:-joint}
+ADV_FRAC_FP=${ADV_FRAC_FP:-0.05}
+ADV_FRAC_FN=${ADV_FRAC_FN:-0.05}
+ADV_MIN_PIXELS=${ADV_MIN_PIXELS:-20}
+ADV_SEARCH_STEP=${ADV_SEARCH_STEP:-0.25}
+ADV_SEARCH_GROWTH=${ADV_SEARCH_GROWTH:-1.25}
+ADV_SEARCH_MAX_STEPS=${ADV_SEARCH_MAX_STEPS:-18}
+ADV_OVERSHOOT_CAP=${ADV_OVERSHOOT_CAP:-0.0}
 ADV_DOWN=${ADV_DOWN:-False}
 ADV_DOWN_TARGET_LOG_DROP=${ADV_DOWN_TARGET_LOG_DROP:-0.5}
 COUNT_OUTPUT=${COUNT_OUTPUT:-both}
@@ -73,6 +83,13 @@ for ITER in $ITERATIONS; do
             ++model.adv_target_dice_drop="$ADV_TARGET_DICE_DROP" \
             ++model.count_target="$COUNT_TARGET" \
             ++model.adv_mode="$ADV_MODE" \
+            ++model.adv_frac_fp="$ADV_FRAC_FP" \
+            ++model.adv_frac_fn="$ADV_FRAC_FN" \
+            ++model.adv_min_pixels="$ADV_MIN_PIXELS" \
+            ++model.adv_search_step="$ADV_SEARCH_STEP" \
+            ++model.adv_search_growth="$ADV_SEARCH_GROWTH" \
+            ++model.adv_search_max_steps="$ADV_SEARCH_MAX_STEPS" \
+            ++model.adv_overshoot_cap="$ADV_OVERSHOOT_CAP" \
             ++model.adv_down="$ADV_DOWN" \
             ++model.adv_down_target_log_drop="$ADV_DOWN_TARGET_LOG_DROP" \
             ++model.count_output="$COUNT_OUTPUT" \

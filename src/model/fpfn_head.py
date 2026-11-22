@@ -71,6 +71,21 @@ head and an FN head are combined into one (`CombinedFPFNHead`, `attach_fpfn_head
 fn_module=...)`), which returns (log(1+FP_hat) of the FP head, log(1+FN_hat) of the FN head).
 `adv_mode='split'` is not available for single-count heads.
 
+Per-image error budget (`adv_mode='gt_frac'`, meeting 2026-11-22): instead of a batch-wide
+controller on a mean Dice drop, EVERY clean image is moved until its U-Net mask has gained
+`adv_frac_fp` * |G| false positives AND `adv_frac_fn` * |G| false negatives (default 5 % + 5 %
+of its own ground-truth size, at least `adv_min_pixels`; both scaled by the warm-up ramp).
+Counted netto on the hard mask: dFP = FP(x') - FP(x), dFN = FN(x') - FN(x).  The directions
+still come from the head, as in the split mode: d_fp = +d log(1 + FP_hat) / dx and
+d_fn = +d log(1 + FN_hat) / dx (per image L2-normalized, one forward/backward as before), now for
+every image.  x' = x + a_i d_fp + b_i d_fn; the step lengths a_i, b_i grow geometrically from
+`adv_search_step` by `adv_search_growth` (a_i only while dFP_i is short of its target, b_i while
+dFN_i is), checked after every growth step with a forward pass of the U-Net alone (no head, no
+gradient), up to `adv_search_max_steps` times.  Images that do not reach a target within the budget are
+used anyway; the fractions that do are logged (`adv_reach_fp` / `adv_reach_fn`).  There is no
+controller: the step size is found per image.  The directions are not re-computed during the
+search (like the single step of the other modes), so the head is evaluated once per step.
+
 Learning-rate schedule: `ReduceLROnPlateau` monitors `lr_monitor`.  The default 'val_loss'
 includes the adversarial loss from epoch adversarial_skip_epochs + 1 on; that jump is never
 undone, so the scheduler cuts the LR 4x by 10 within ~100 epochs and the head stops learning
@@ -133,7 +148,7 @@ class FPFNPredictionHead(PredictionHead):
 
 
 COUNT_TARGETS = ('hard', 'soft')
-ADV_MODES = ('joint', 'split')
+ADV_MODES = ('joint', 'split', 'gt_frac')
 COUNT_OUTPUTS = ('both', 'fp', 'fn')   # which count(s) the head is trained on
 LR_MONITORS = ('val_loss', 'val_loss_clean')
 _CHANNEL = {'fp': 0, 'fn': 1}
@@ -200,7 +215,116 @@ def dice_from_counts(size: Tensor, fp: Tensor, fn: Tensor) -> Tensor:
 # Lightning module
 # --------------------------------------------------------------------------------------
 
-class FPFNPredictionLightningModule(L.LightningModule):
+class GtFracSearchMixin:
+    """Warm-up ramp, input-gradient directions and the per-image error-budget search
+    (`adv_mode='gt_frac'`), shared by the FP/FN head and the error-map head
+    (model/error_map_head.py).
+
+    Expects on `self`: wrapper (ScorePredictionWrapper; the U-Net is `wrapper.model`),
+    num_classes, perturbations, current_epoch, adversarial_skip_epochs,
+    adversarial_warmup_epochs, adv_frac_fp, adv_frac_fn, adv_min_pixels, adv_search_step,
+    adv_search_growth, adv_search_max_steps, _last_search; optional adv_overshoot_cap.
+    """
+
+    def adversarial_active(self) -> bool:
+        return self.perturbations == 'predictor' and self.current_epoch >= self.adversarial_skip_epochs
+
+    def effective_step_factor(self) -> float:
+        """0 during the skip epochs, then a linear ramp to 1 (same as the score predictor)."""
+        if self.current_epoch < self.adversarial_skip_epochs:
+            return 0.0
+        if self.adversarial_warmup_epochs <= 0:
+            return 1.0
+        ramp = self.current_epoch - self.adversarial_skip_epochs
+        return min(1.0, (ramp + 1) / self.adversarial_warmup_epochs)
+
+    @staticmethod
+    def _direction(err: Tensor, x_leaf: Tensor, rows: slice):
+        """Per-sample normalized d err / d x for `rows` of `x_leaf`, and its mean L2 norm."""
+        (grad,) = torch.autograd.grad(err, x_leaf, retain_graph=True)
+        grad = torch.nan_to_num(grad[rows].float(), nan=0.0, posinf=0.0, neginf=0.0)
+        norm = grad.flatten(1).norm(2, dim=1).view(-1, 1, 1, 1)
+        return grad / (norm + 1e-8), float(norm.mean().item()) if norm.numel() else float('nan')
+
+    def gt_frac_budget(self, gt_size: Tensor) -> tuple:
+        """Target rise of the hard FP / FN counts [n, C-1]: frac * |G| (at least
+        `adv_min_pixels`), times the warm-up ramp."""
+        ramp = self.effective_step_factor()
+        fp = (self.adv_frac_fp * gt_size).clamp_min(self.adv_min_pixels) * ramp
+        fn = (self.adv_frac_fn * gt_size).clamp_min(self.adv_min_pixels) * ramp
+        return fp, fn
+
+    def _grow(self, v: Tensor) -> Tensor:
+        if self.adv_search_growth == 1.0:
+            return v + self.adv_search_step
+        return torch.where(v > 0, v * self.adv_search_growth, torch.full_like(v, self.adv_search_step))
+
+    @torch.no_grad()
+    def _gt_frac_search(self, x: Tensor, d_fp: Tensor, d_fn: Tensor,
+                        target: Tensor, clean_logits: Tensor):
+        """Per-image step lengths (a, b) [n, 1, 1, 1] along d_fp / d_fn such that the hard
+        U-Net mask of x + a d_fp + b d_fn has gained >= the FP and FN budget (netto, vs. the
+        clean mask), U-Net forward only.  A length that is still short of its budget grows
+        geometrically: 0 -> `adv_search_step` -> * `adv_search_growth` -> ... (growth 1: linear
+        increments of `adv_search_step`), at most `adv_search_max_steps` times (defaults
+        0.25 * 1.25^17 ~ 11, i.e. ~2.5x the old Dice-0.1 step of ~4.5; overshoot <= 25 % of the
+        length).
+
+        `adv_overshoot_cap` c > 0 (default 0 = off): an image whose dFP or dFN exceeds c times its
+        budget is reset to its previous lengths (unless that was the clean image) and stops.  Without it, the length of a count
+        that does not reach its budget keeps growing to the maximum, and that direction can drive
+        the OTHER count far beyond its budget (smoke test of the error-map head: dFP ~80 % |G|).
+        Stats of the search go to `self._last_search`."""
+        n = x.size(0)
+        fp0, fn0, _, g = fp_fn_counts(hard_mask(clean_logits.detach()), target, self.num_classes)
+        tgt_fp, tgt_fn = self.gt_frac_budget(g)
+        a = torch.zeros(n, device=x.device, dtype=torch.float32)
+        b = torch.zeros_like(a)
+        need_fp = torch.ones(n, dtype=torch.bool, device=x.device)
+        need_fn = torch.ones_like(need_fp)
+        d_fp, d_fn = d_fp.float(), d_fn.float()
+        dfp = torch.zeros_like(fp0)
+        dfn = torch.zeros_like(fn0)
+        cap = float(getattr(self, 'adv_overshoot_cap', 0.0) or 0.0)
+        capped = torch.zeros(n, dtype=torch.bool, device=x.device)
+        steps = 0
+        for steps in range(1, self.adv_search_max_steps + 1):
+            a_prev, b_prev, dfp_prev, dfn_prev = a, b, dfp, dfn
+            a = torch.where(need_fp, self._grow(a), a)
+            b = torch.where(need_fn, self._grow(b), b)
+            xs = (x.float() + a.view(-1, 1, 1, 1) * d_fp + b.view(-1, 1, 1, 1) * d_fn).to(x.dtype)
+            fp, fn, _, _ = fp_fn_counts(hard_mask(self.wrapper.model(xs)), target, self.num_classes)
+            dfp, dfn = fp - fp0, fn - fn0
+            if cap > 0:
+                over = ~capped & ((dfp > cap * tgt_fp).any(1) | (dfn > cap * tgt_fn).any(1))
+                back = over & ((a_prev > 0) | (b_prev > 0))   # first step: keep it, never return x
+                a, b = torch.where(back, a_prev, a), torch.where(back, b_prev, b)
+                dfp = torch.where(back[:, None], dfp_prev, dfp)
+                dfn = torch.where(back[:, None], dfn_prev, dfn)
+                capped = capped | over
+            need_fp = (dfp < tgt_fp).any(1) & ~capped
+            need_fn = (dfn < tgt_fn).any(1) & ~capped
+            if not (need_fp | need_fn).any():
+                break
+        need_fp = (dfp < tgt_fp).any(1)          # for the stats: budget reached or not
+        need_fn = (dfn < tgt_fn).any(1)
+        gs = g.clamp_min(1)
+        self._last_search = {
+            'reach_fp': (~need_fp).float().mean().view(1).cpu(),
+            'reach_fn': (~need_fn).float().mean().view(1).cpu(),
+            'search_steps': torch.tensor([float(steps)]),
+            'capped': capped.float().mean().view(1).cpu(),
+            'step_fp': a.mean().view(1).cpu(),
+            'step_fn': b.mean().view(1).cpu(),
+            'rel_dfp': (dfp / gs).mean().view(1).cpu(),
+            'rel_dfn': (dfn / gs).mean().view(1).cpu(),
+            'rel_target_fp': (tgt_fp / gs).mean().view(1).cpu(),
+            'rel_target_fn': (tgt_fn / gs).mean().view(1).cpu(),
+        }
+        return a.view(-1, 1, 1, 1), b.view(-1, 1, 1, 1)
+
+
+class FPFNPredictionLightningModule(GtFracSearchMixin, L.LightningModule):
 
     def __init__(
         self,
@@ -219,6 +343,13 @@ class FPFNPredictionLightningModule(L.LightningModule):
         adv_mode: str = 'joint',
         adv_down: bool = False,
         adv_down_target_log_drop: float = 0.5,
+        adv_frac_fp: float = 0.05,
+        adv_frac_fn: float = 0.05,
+        adv_min_pixels: float = 20.0,
+        adv_search_step: float = 0.25,
+        adv_search_growth: float = 1.25,
+        adv_search_max_steps: int = 18,
+        adv_overshoot_cap: float = 0.0,
         count_output: str = 'both',
         lr_monitor: str = 'val_loss',
         metadata: Optional[Dict] = None,
@@ -237,6 +368,8 @@ class FPFNPredictionLightningModule(L.LightningModule):
             raise ValueError(f"count_output must be one of {COUNT_OUTPUTS}, got {count_output!r}")
         if count_output != 'both' and adv_mode != 'joint':
             raise ValueError("a single-count head (count_output='fp'/'fn') has one adversary: adv_mode='joint'")
+        if adv_search_step <= 0 or adv_search_max_steps < 1 or adv_search_growth < 1:
+            raise ValueError('need adv_search_step > 0, adv_search_growth >= 1, adv_search_max_steps >= 1')
         if lr_monitor not in LR_MONITORS:
             raise ValueError(f"lr_monitor must be one of {LR_MONITORS}, got {lr_monitor!r}")
         self.wrapper = wrapper
@@ -254,6 +387,14 @@ class FPFNPredictionLightningModule(L.LightningModule):
         self.adv_mode = adv_mode
         self.adv_down = bool(adv_down)
         self.adv_down_target_log_drop = float(adv_down_target_log_drop)
+        self.adv_frac_fp = float(adv_frac_fp)
+        self.adv_frac_fn = float(adv_frac_fn)
+        self.adv_min_pixels = float(adv_min_pixels)
+        self.adv_search_step = float(adv_search_step)
+        self.adv_search_growth = float(adv_search_growth)
+        self.adv_search_max_steps = int(adv_search_max_steps)
+        self.adv_overshoot_cap = float(adv_overshoot_cap)
+        self._last_search: Dict[str, Tensor] = {}
         self.count_output = count_output
         self.lr_monitor = lr_monitor
         self.metadata = metadata
@@ -310,26 +451,6 @@ class FPFNPredictionLightningModule(L.LightningModule):
             return log_error(log_counts, self.adv_fn_weight if fn_weight is None else fn_weight)
         return log_counts[..., _CHANNEL[self.count_output]].float().mean(1)
 
-    def adversarial_active(self) -> bool:
-        return self.perturbations == 'predictor' and self.current_epoch >= self.adversarial_skip_epochs
-
-    def effective_step_factor(self) -> float:
-        """0 during the skip epochs, then a linear ramp to 1 (same as the score predictor)."""
-        if self.current_epoch < self.adversarial_skip_epochs:
-            return 0.0
-        if self.adversarial_warmup_epochs <= 0:
-            return 1.0
-        ramp = self.current_epoch - self.adversarial_skip_epochs
-        return min(1.0, (ramp + 1) / self.adversarial_warmup_epochs)
-
-    @staticmethod
-    def _direction(err: Tensor, x_leaf: Tensor, rows: slice):
-        """Per-sample normalized d err / d x for `rows` of `x_leaf`, and its mean L2 norm."""
-        (grad,) = torch.autograd.grad(err, x_leaf, retain_graph=True)
-        grad = torch.nan_to_num(grad[rows].float(), nan=0.0, posinf=0.0, neginf=0.0)
-        norm = grad.flatten(1).norm(2, dim=1).view(-1, 1, 1, 1)
-        return grad / (norm + 1e-8), float(norm.mean().item()) if norm.numel() else float('nan')
-
     def input_gradient(self, x: Tensor, pred: Tensor, x_leaf: Tensor):
         """Per-sample normalized d err / d x and its mean L2 norm, err = `own_error`
         (log(1 + FP_hat + a FN_hat), or the single count of an FP / FN head).
@@ -340,9 +461,15 @@ class FPFNPredictionLightningModule(L.LightningModule):
         n = x.size(0)
         return self._direction(self.own_error(pred[:n]).sum(), x_leaf, slice(0, n))
 
-    def adversarial_inputs(self, x: Tensor, pred: Tensor, x_leaf: Tensor):
+    def adversarial_inputs(self, x: Tensor, pred: Tensor, x_leaf: Tensor,
+                           target: Optional[Tensor] = None, logits: Optional[Tensor] = None):
         """(up, down, n_fp): steps that raise the predicted error and, with `adv_down`, one
         that lowers it like the TTA (`adv_down_gradient_factor`; else down = None).
+
+        gt_frac : every image along a_i d_fp + b_i d_fn (d_fp = +d log(1 + FP_hat), d_fn =
+                  +d log(1 + FN_hat), normalized), a_i / b_i searched per image until the
+                  hard mask has gained its FP / FN budget (`_gt_frac_search`); needs `target`
+                  and the clean `logits` (rows [:n]).  n_fp = None.
 
         joint : all clean images along +d err (`adv_gradient_factor`), err = log(1 + FP_hat +
                 a FN_hat), or log(1 + FP_hat) / log(1 + FN_hat) for a single-count head;
@@ -358,6 +485,15 @@ class FPFNPredictionLightningModule(L.LightningModule):
             n_fp = None
             joint, self._last_grad_norm = self.input_gradient(x, pred, x_leaf)
             up = xd + self.adv_gradient_factor * joint
+        elif self.adv_mode == 'gt_frac':
+            if target is None or logits is None:
+                raise ValueError("adv_mode='gt_frac' needs the target and the clean logits")
+            n_fp = None
+            rows = slice(0, n)
+            d_fp, self._last_fp_grad_norm = self._direction(pred[rows, :, 0].sum(), x_leaf, rows)
+            d_fn, self._last_fn_grad_norm = self._direction(pred[rows, :, 1].sum(), x_leaf, rows)
+            a, b = self._gt_frac_search(xd, d_fp, d_fn, target[:n], logits[:n])
+            up = xd + a * d_fp + b * d_fn
         else:
             n_fp = n // 2
             fp_rows, fn_rows = slice(0, n_fp), slice(n_fp, n)
@@ -425,7 +561,15 @@ class FPFNPredictionLightningModule(L.LightningModule):
             dlog = (tgt[up_rows] - adv['true_log_counts']).float()   # [n_up, C-1, 2] rise of log(1+FP|FN)
             target_delta = self.adv_target_dice_drop * self.effective_step_factor()
             metrics['adv_observed_delta'] = drop.detach().mean().view(1).cpu()
-            for name, rows in self._halves(n_up, adv['n_fp']):
+            if self.adv_mode == 'gt_frac':
+                # no controller; realized netto rise of the hard counts relative to |G|
+                fp_a, fn_a, _, _ = fp_fn_counts(hard_mask(logits[up_rows].detach()), t_all[up_rows], self.num_classes)
+                g_a = adv['gt_size'].clamp_min(1)
+                metrics['adv_rel_dfp_realized'] = ((fp_a - adv['hard_fp']) / g_a).mean().view(1).cpu()
+                metrics['adv_rel_dfn_realized'] = ((fn_a - adv['hard_fn']) / g_a).mean().view(1).cpu()
+                metrics['adv_true_dlog_fp'] = dlog[..., 0].mean().view(1).cpu()
+                metrics['adv_true_dlog_fn'] = dlog[..., 1].mean().view(1).cpu()
+            for name, rows in ([] if self.adv_mode == 'gt_frac' else self._halves(n_up, adv['n_fp'])):
                 if drop[rows].numel() == 0:
                     continue
                 tag = f'adv_{name}_' if name else 'adv_'
@@ -455,7 +599,7 @@ class FPFNPredictionLightningModule(L.LightningModule):
             metrics['adv_down_dice_gain'] = (dice[down_rows] - down['dice']).mean().detach().view(1).cpu()
 
         if use_adv:
-            adv_x, down_x, n_fp = self.adversarial_inputs(x, pred, x_all)
+            adv_x, down_x, n_fp = self.adversarial_inputs(x, pred, x_all, target=t, logits=logits)
             self.adversarial_batch = {
                 'input': adv_x,
                 'target': t.detach(),
@@ -463,6 +607,11 @@ class FPFNPredictionLightningModule(L.LightningModule):
                 'true_log_counts': tgt[:n].detach(),
                 'n_fp': n_fp,   # split mode: rows [:n_fp] FP adversary, rest FN; None = joint
             }
+            if self.adv_mode == 'gt_frac':
+                fp0, fn0, _, g0 = fp_fn_counts(hard_mask(logits[:n].detach()), t, self.num_classes)
+                self.adversarial_batch.update({'hard_fp': fp0, 'hard_fn': fn0, 'gt_size': g0})
+                for k, v in self._last_search.items():
+                    metrics[f'adv_{k}'] = v
             if down_x is not None:
                 self.adversarial_down_batch = {
                     'input': down_x,
@@ -472,7 +621,10 @@ class FPFNPredictionLightningModule(L.LightningModule):
                     'true_log_counts': tgt[:n].detach(),
                 }
                 metrics['adv_down_gradient_factor'] = torch.tensor([self.adv_down_gradient_factor])
-            if n_fp is None:
+            if self.adv_mode == 'gt_frac':
+                metrics['adv_fp_grad_norm'] = torch.tensor([self._last_fp_grad_norm])
+                metrics['adv_fn_grad_norm'] = torch.tensor([self._last_fn_grad_norm])
+            elif n_fp is None:
                 metrics['adv_gradient_factor'] = torch.tensor([self.adv_gradient_factor])
                 metrics['adv_grad_norm'] = torch.tensor([self._last_grad_norm])
             else:
@@ -499,6 +651,15 @@ class FPFNPredictionLightningModule(L.LightningModule):
                   f" | adv factor {self.adv_gradient_factor:.3f} grad norm {mean('adv_grad_norm'):.2e}"
                   f" true Dice drop {mean('adv_observed_delta'):+.3f} {target_txt}"
                   f" true dlog FP {mean('adv_true_dlog_fp'):+.3f} FN {mean('adv_true_dlog_fn'):+.3f}")
+        if 'adv_reach_fp' in keys:
+            print(f"[epoch {self.current_epoch}] loss clean {mean('loss_clean'):.3f} adv {mean('loss_adv'):.3f}"
+                  f" | gt_frac target dFP/|G| {mean('adv_rel_target_fp'):.3f} dFN/|G| {mean('adv_rel_target_fn'):.3f}"
+                  f" | search: dFP {mean('adv_rel_dfp'):+.3f} dFN {mean('adv_rel_dfn'):+.3f}"
+                  f" reached FP {mean('adv_reach_fp'):.2f} FN {mean('adv_reach_fn'):.2f} capped {mean('adv_capped'):.2f}"
+                  f" steps {mean('adv_search_steps'):.1f} a {mean('adv_step_fp'):.2f} b {mean('adv_step_fn'):.2f}"
+                  f" | realized dFP {mean('adv_rel_dfp_realized'):+.3f} dFN {mean('adv_rel_dfn_realized'):+.3f}"
+                  f" true Dice drop {mean('adv_observed_delta'):+.3f}"
+                  f" dlog FP {mean('adv_true_dlog_fp'):+.3f} FN {mean('adv_true_dlog_fn'):+.3f}")
         if 'adv_fp_gradient_factor' in keys:
             print(f"[epoch {self.current_epoch}] loss clean {mean('loss_clean'):.3f} adv {mean('loss_adv'):.3f} {target_txt}")
             for name in ('fp', 'fn'):
@@ -538,7 +699,7 @@ class FPFNPredictionLightningModule(L.LightningModule):
             'loss': self.regression_loss(pred, tgt).detach().cpu(),
         }
         if adversarial:
-            adv_x, down_x, n_fp = self.adversarial_inputs(x, pred, x_leaf)
+            adv_x, down_x, n_fp = self.adversarial_inputs(x, pred, x_leaf, target=t, logits=logits)
             kind = torch.full((x.size(0),), ADV_KIND['joint'], dtype=torch.long)
             if n_fp is not None:
                 kind[:n_fp], kind[n_fp:] = ADV_KIND['fp'], ADV_KIND['fn']
@@ -568,6 +729,16 @@ class FPFNPredictionLightningModule(L.LightningModule):
                 'adv_kind': kind,                                  # ADV_KIND per sample
                 'adv_true_dlog': (tgt_a - tgt).float().cpu(),      # [B, C-1, 2] rise of log(1+FP|FN)
             })
+            # netto rise of the HARD counts relative to |G| (the gt_frac budget), every mode
+            fp0, fn0, _, g = fp_fn_counts(hard_mask(logits.detach()), t, self.num_classes)
+            fp_a, fn_a, _, _ = fp_fn_counts(hard_mask(logits_a), t, self.num_classes)
+            gs = g.clamp_min(1)
+            out['adv_rel_dfp'] = ((fp_a - fp0) / gs).mean(1).cpu()
+            out['adv_rel_dfn'] = ((fn_a - fn0) / gs).mean(1).cpu()
+            if self.adv_mode == 'gt_frac':
+                b_fp, b_fn = self.gt_frac_budget(g)
+                out['adv_reach_fp'] = ((fp_a - fp0) >= b_fp).all(1).float().cpu()
+                out['adv_reach_fn'] = ((fn_a - fn0) >= b_fn).all(1).float().cpu()
         return out
 
     def validation_step(self, batch, batch_idx):
@@ -585,7 +756,8 @@ class FPFNPredictionLightningModule(L.LightningModule):
         self.log('val_loss_clean', outs['loss'].mean(), on_epoch=True, logger=True)
         if 'adv_loss' in outs:
             self.log('val_loss_adv', outs['adv_loss'].mean(), on_epoch=True, logger=True)
-        for k in ('adv_down_loss', 'adv_down_pred_drop', 'adv_down_true_drop', 'adv_down_dice_gain'):
+        for k in ('adv_down_loss', 'adv_down_pred_drop', 'adv_down_true_drop', 'adv_down_dice_gain',
+                  'adv_rel_dfp', 'adv_rel_dfn', 'adv_reach_fp', 'adv_reach_fn'):
             if k in outs:
                 self.log(f'val_{k}', outs[k].float().mean(), on_epoch=True, logger=True)
         if 'adv_kind' in outs:  # per up adversary: true Dice drop and rise of the true log counts
@@ -689,6 +861,13 @@ def get_fpfn_prediction_module(
         adv_mode=str(getattr(model_cfg, 'adv_mode', 'joint')),  # old heads: joint
         adv_down=bool(getattr(model_cfg, 'adv_down', False)),
         adv_down_target_log_drop=float(getattr(model_cfg, 'adv_down_target_log_drop', 0.5)),
+        adv_frac_fp=float(getattr(model_cfg, 'adv_frac_fp', 0.05)),
+        adv_frac_fn=float(getattr(model_cfg, 'adv_frac_fn', 0.05)),
+        adv_min_pixels=float(getattr(model_cfg, 'adv_min_pixels', 20)),
+        adv_search_step=float(getattr(model_cfg, 'adv_search_step', 0.25)),
+        adv_search_growth=float(getattr(model_cfg, 'adv_search_growth', 1.25)),
+        adv_search_max_steps=int(getattr(model_cfg, 'adv_search_max_steps', 18)),
+        adv_overshoot_cap=float(getattr(model_cfg, 'adv_overshoot_cap', 0.0)),
         count_output=str(getattr(model_cfg, 'count_output', 'both')),   # old heads: both
         lr_monitor=str(getattr(model_cfg, 'lr_monitor', 'val_loss')),
         metadata=metadata,
