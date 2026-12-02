@@ -4,7 +4,7 @@ import hydra
 sys.path.append('../')
 from data_utils import get_data_module
 from model.unet import get_unet_module, get_unet_module_trainer
-from utils import find_unet_checkpoint
+from utils import find_unet_checkpoint, results_subdir
 import torch
 import lightning as L
 from pathlib import Path
@@ -48,7 +48,7 @@ def main(cfg):
             dataset=data_cfg.dataset,
             split=split,
             dropout=getattr(cfg.unet, 'dropout', None),
-            newest=True
+            newest=True, legacy_resampling=getattr(data_cfg, 'legacy_resampling', False)
         )
 
     if ckpt_path is not None:
@@ -110,7 +110,7 @@ def main(cfg):
                     metrics_clean[k] = [b[k] for b in predictions if k in b]
 
     # Save metrics
-    results_dir = Path('../../results/unet_eval_auto')
+    results_dir = Path('../..') / results_subdir(cfg.data) / 'unet_eval_auto'  # v2 must not overwrite the old files
     results_dir.mkdir(parents=True, exist_ok=True)
     # Name file by dataset + split
     tag = split

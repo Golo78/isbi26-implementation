@@ -16,6 +16,30 @@ Quality control (QC) experiments for segmentation reliability. This repo trains 
 ## Installation
 TODO
 
+## Model versions (PMRI loader fix, 2026-12-02)
+The PMRI loader used to resample the wrong axes (y and the slice axis instead of x and y), so image and
+mask came from different slices (see `src/notebooks/results/meetings/Fehler-Codebase-1-12.ipynb`, section 1).
+It is fixed in `PMRIDataset._load_data`; all models trained with the fixed loader go to `pre-trained/v2/`:
+
+| models | fixed loader (default) | old loader (before 2026-12-02) |
+|---|---|---|
+| U-Nets | `pre-trained/v2/monai-unets/` | `pre-trained/monai-unets/` |
+| score predictors | `pre-trained/v2/score-predictors/<pre_norm\|post-norm>_with_logits/` | `pre-trained/score-predictors/...` |
+| FP/FN heads | `pre-trained/v2/fpfn-heads/` | `pre-trained/fpfn-heads/` |
+| error-map heads | `pre-trained/v2/error-map-heads/` | `pre-trained/error-map-heads/` |
+
+- Old models can only be evaluated with the old loader: `++data.legacy_resampling=True` plus the old folders
+  (`++unet.checkpoint_dir=pre-trained/monai-unets/ ++trainer.ckpt_dir=pre-trained/score-predictors/`,
+  `FPFN_HEAD_DIR=pre-trained/fpfn-heads`). Mixing loader and folder raises an error
+  (`utils.check_loader_version`).
+- Score predictors and heads record their U-Net (`unet_checkpoint`) and loader (`legacy_resampling`) in the
+  checkpoint metadata; `eval_latent_tta.py` loads exactly that U-Net and aborts if an FP/FN head was trained
+  on another one.
+- `data.non_empty_target` is now passed on for PMRI (default `True` = only slices with prostate, as before).
+- Outputs of runs with the fixed loader go to `results/v2/` (same subfolders as before, e.g.
+  `results/v2/unet_eval_auto/`, `results/v2/<RESULT_DIR>/`), so they neither overwrite the old files nor mix
+  with old runs in the same folder (`utils.results_subdir`). Runs with `legacy_resampling=True` still write to `results/`.
+
 ## Training 
 UNet training and eval:
 - [src/apps/train_unet_per_split.sh](src/apps/train_unet_per_split.sh)

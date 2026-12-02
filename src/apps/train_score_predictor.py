@@ -5,7 +5,7 @@ import hydra
 sys.path.append('../')
 from data_utils import get_data_module
 from model.unet import get_unet_module
-from utils import find_unet_checkpoint
+from utils import find_unet_checkpoint, results_subdir
 from model.score_adapter import (
     get_score_prediction_module, 
     get_score_prediction_module_trainer,
@@ -34,7 +34,7 @@ def main(cfg):
         dataset=cfg.data.dataset,
         split=cfg.data.split,
         dropout=getattr(cfg.unet, 'dropout', None),
-        newest=True
+        newest=True, legacy_resampling=getattr(cfg.data, 'legacy_resampling', False)
     )
     if ckpt_path is None:
         raise FileNotFoundError(f"No UNet checkpoint found in {base_dir} for dataset={cfg.data.dataset} split={cfg.data.split}")
@@ -54,11 +54,17 @@ def main(cfg):
     print(OmegaConf.to_yaml(cfg))
     
     # cfg.model.hausdorff_sigma = HAUSDORFF_SIGMAS[cfg.data.dataset][cfg.data.split]
+    # the U-Net checkpoint and the loader version travel with the predictor (as for the FP/FN and
+    # error-map heads), so an evaluation can load exactly this U-Net instead of "the newest one"
+    metadata = OmegaConf.to_container(cfg.model)
+    metadata['unet_checkpoint'] = str(ckpt_path)
+    metadata['data_split'] = str(cfg.data.split)
+    metadata['legacy_resampling'] = bool(getattr(cfg.data, 'legacy_resampling', False))
     model = get_score_prediction_module(
         data_cfg=cfg.data,
         model_cfg=cfg.model,
         unet=unet,
-        metadata=OmegaConf.to_container(cfg.model), #TODO
+        metadata=metadata,
         ckpt=ckpt
     )
 
@@ -106,7 +112,7 @@ def main(cfg):
             prediction_clean = clean_predictions(prediction, datamodule, model)
             evaluation = collect_eval_from_predictions(prediction_clean)
             model_name = ckpt_path.split('/')[-1].replace('0.', '0-').split('.')[0]
-            save_dir = f'{cfg.trainer.root_dir}/results/{cfg.trainer.result_dir}/{model_name}'
+            save_dir = f'{cfg.trainer.root_dir}/{results_subdir(cfg.data)}/{cfg.trainer.result_dir}/{model_name}'
             os.makedirs(save_dir, exist_ok=True)
             packaged = {
                 'metadata': {

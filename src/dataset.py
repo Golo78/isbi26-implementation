@@ -100,6 +100,7 @@ class PMRIDataset(Dataset):
         non_empty_target: bool = True,
         normalize: bool = True,
         include_meta: bool = False,  # deprecated: retained for backward-compat, no per-sample return
+        legacy_resampling: bool = False,
     ):
         """Initialize a (multi-)site PMRI slice dataset.
 
@@ -121,6 +122,10 @@ class PMRIDataset(Dataset):
             Normalize per-dataset using global mean/std.
         include_meta : bool
             Store per-slice metadata (site_letter, site_name, vendor, coil, field_strength_T, split, split_part).
+        legacy_resampling : bool
+            False (default): resample the in-plane axes with their own spacing, slices untouched.
+            True: the old, buggy resampling (wrong axes, image/mask slice offset) -- ONLY to evaluate
+            models trained before 2026-12-02 (checkpoints directly under pre-trained/, not pre-trained/v2/).
         """
 
         if split is not None and (sites is not None or domain is not None):
@@ -162,6 +167,7 @@ class PMRIDataset(Dataset):
         self.split_part = split_part
         self._data_dir = Path(data_dir).resolve()
         self._non_empty_target = non_empty_target
+        self._legacy_resampling = bool(legacy_resampling)
         self._normalize = normalize
         self._include_meta = include_meta  # kept for backward compatibility (no longer returned per sample)
         self.target_spacing = 0.5
@@ -196,25 +202,51 @@ class PMRIDataset(Dataset):
                     x_img = nib.load(case_input_path)
                     y_img = nib.load(case_target_path)
 
-                    spacing = x_img.header.get_zooms()[0]
-                    x = torch.tensor(x_img.get_fdata())  # (H,W,D)
+                    x = torch.tensor(x_img.get_fdata())  # (x, y, D): NIfTI array axes, D = slices
                     y = torch.tensor(y_img.get_fdata(), dtype=torch.long)
 
-                    scale_factor = (1 / self.target_spacing * spacing, 1 / self.target_spacing * spacing)
-                    x = interpolate(
-                        x.unsqueeze(1),
-                        scale_factor=scale_factor,
-                        mode='bilinear',
-                        align_corners=True
-                    ).squeeze(1)
-                    y = interpolate(
-                        y.unsqueeze(1).float(),
-                        scale_factor=scale_factor,
-                        mode='nearest'
-                    ).long().squeeze(1)
-
-                    x = self._crop(x)
-                    y = self._crop(y)
+                    if self._legacy_resampling:
+                        # OLD loader, kept only to reproduce models trained before 2026-12-02 (pre-trained/
+                        # without v2/). BUG: interpolate scales the LAST two axes, i.e. y and the slice
+                        # axis D (not x and y), with the x spacing only; image (bilinear, align_corners=True)
+                        # and mask (nearest) are sampled at different slice positions (offset up to ~2
+                        # slices), and the crop pads the slice axis to 384 with empty slices.
+                        spacing = x_img.header.get_zooms()[0]
+                        scale_factor = (1 / self.target_spacing * spacing, 1 / self.target_spacing * spacing)
+                        x = interpolate(
+                            x.unsqueeze(1),
+                            scale_factor=scale_factor,
+                            mode='bilinear',
+                            align_corners=True
+                        ).squeeze(1)
+                        y = interpolate(
+                            y.unsqueeze(1).float(),
+                            scale_factor=scale_factor,
+                            mode='nearest'
+                        ).long().squeeze(1)
+                        x = self._crop(x)
+                        y = self._crop(y)
+                    else:
+                        # Resample only the two in-plane axes, each with its own pixel spacing, to
+                        # target_spacing; the slice axis is left untouched, so slice k of image and mask
+                        # is raw slice k. Image (bilinear, align_corners=False) and mask (nearest-exact)
+                        # use the same pixel-centre convention, so they stay aligned in-plane as well.
+                        zx, zy = (float(v) for v in x_img.header.get_zooms()[:2])
+                        scale_factor = (zx / self.target_spacing, zy / self.target_spacing)
+                        x = interpolate(
+                            x.permute(2, 0, 1).unsqueeze(1).float(),   # (D, 1, x, y)
+                            scale_factor=scale_factor,
+                            mode='bilinear',
+                            align_corners=False
+                        ).squeeze(1)
+                        y = interpolate(
+                            y.permute(2, 0, 1).unsqueeze(1).float(),
+                            scale_factor=scale_factor,
+                            mode='nearest-exact'
+                        ).long().squeeze(1)
+                        # crop / pad the in-plane axes to 384 x 384, then back to (x, y, D)
+                        x = self._crop(x).permute(1, 2, 0)
+                        y = self._crop(y).permute(1, 2, 0)
 
                     # Append data and track case slice count/id for subject-safe splitting
                     self.input.append(x)

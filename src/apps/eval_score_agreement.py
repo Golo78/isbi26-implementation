@@ -18,7 +18,7 @@ from tqdm import tqdm
 sys.path.append('../')
 from data_utils import get_data_module
 from model.unet import get_unet_module
-from utils import find_unet_checkpoint
+from utils import find_unet_checkpoint, results_subdir
 from losses import dice_per_class_loss, surface_loss
 
 def pairwise_dice(predicted_segmentation, num_classes):
@@ -91,7 +91,7 @@ def main(cfg):
         dataset=dataset,
         split=split,
         dropout=getattr(unet_cfg, 'dropout', None),
-        newest=True
+        newest=True, legacy_resampling=getattr(cfg.data, 'legacy_resampling', False)
     )
     if ckpt_path is None:
         raise FileNotFoundError(f"No UNet checkpoint found in {base_dir} for dataset={dataset} split={split}")
@@ -173,7 +173,8 @@ def main(cfg):
 
         print(f"Correlation {score_type}: {correlation:.4f}")
 
-    save_path = f'../../results/{dataset}_{split}_{score_type}_score-agreement-{cfg.batch_size}-{cfg.run_id}.pt'
+    save_path = f'../../{results_subdir(cfg.data)}/{dataset}_{split}_{score_type}_score-agreement-{cfg.batch_size}-{cfg.run_id}.pt'
+    os.makedirs(os.path.dirname(save_path), exist_ok=True)
     save(results, save_path)
     print(f"Results saved to: {save_path}")
 

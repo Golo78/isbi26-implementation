@@ -5,3 +5,5 @@ dist: 'all'
 batch_size: 32
 train_transforms: 'global_transforms'
 input_shape: [1, 1, 384, 384]
+non_empty_target: true      # only slices with prostate (default, as before); false keeps all slices
+legacy_resampling: false    # true = old buggy resampling, ONLY for models trained before 2026-12-02 (pre-trained/ without v2/)

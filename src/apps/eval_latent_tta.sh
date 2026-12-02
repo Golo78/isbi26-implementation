@@ -8,7 +8,7 @@ set -euo pipefail
 #   DATASETS        Space-separated datasets (default: "pmri")
 #   SPLITS          Space-separated split tags (overrides per-dataset defaults)
 #   CKPT_NAME       Substring selecting the score predictor (e.g. cleanHalf_0)
-#   CKPT_SUBDIR     Subdirectory under pre-trained/score-predictors
+#   CKPT_SUBDIR     Subdirectory under pre-trained/v2/score-predictors (trainer.ckpt_dir)
 #                   (use score-predictors-using-logits for the logits variant)
 #   ADAPT_SITES     Python list of adn.N indices, e.g. "[0,17]"
 #   MAX_STEPS       Ascent steps (default 20)
@@ -32,7 +32,7 @@ set -euo pipefail
 #   PSEUDO_SEED     seed of the recall noise (default 0)
 #   FPFN_HEAD_NAME  FP/FN head checkpoint name (default null: fpfn_<k> for CKPT_NAME cleanHalf_<k>)
 #   FPFN_HEAD_NAME_FN  separate heads: name of the FN-only head (FPFN_HEAD_NAME = the FP-only head)
-#   FPFN_HEAD_DIR   folder of the FP/FN heads (default pre-trained/fpfn-heads)
+#   FPFN_HEAD_DIR   folder of the FP/FN heads (default pre-trained/v2/fpfn-heads)
 #   ADAPT_LOGITS    True | False       (additional affine on the UNet logits)
 #   LOGIT_LR        Adam lr of the logit affine (default: null = same lr)
 #   N_EXAMPLES      images per domain snapshotted + plotted (default 6)
@@ -68,7 +68,7 @@ PSEUDO_MODE=${PSEUDO_MODE:-recall}
 PSEUDO_LEVEL=${PSEUDO_LEVEL:-1.0}
 PSEUDO_CELL=${PSEUDO_CELL:-16}
 PSEUDO_SEED=${PSEUDO_SEED:-0}
-FPFN_HEAD_DIR=${FPFN_HEAD_DIR:-pre-trained/fpfn-heads}
+FPFN_HEAD_DIR=${FPFN_HEAD_DIR:-pre-trained/v2/fpfn-heads}
 FPFN_HEAD_NAME_FN=${FPFN_HEAD_NAME_FN:-null}
 RESULT_DIR=${RESULT_DIR:-latent_tta}
 INCLUDE_TRAIN=${INCLUDE_TRAIN:-False}

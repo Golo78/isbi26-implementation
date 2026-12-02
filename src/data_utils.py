@@ -80,6 +80,11 @@ def get_data_module(
         if not split:
             raise ValueError("For dataset=pmri, provide a canonical split tag in cfg.split (e.g., 'promise12-i2cvb').")
         val_size = getattr(cfg, 'val_size', 0.1)
+        # non_empty_target was not passed on before (PMRI always used the dataset default True)
+        pmri_kwargs = dict(
+            non_empty_target=getattr(cfg, 'non_empty_target', True),
+            legacy_resampling=getattr(cfg, 'legacy_resampling', False),
+        )
         if split == 'all':
             modules = {}
             for split_name in PMRIDataset.available_splits().keys():
@@ -89,6 +94,7 @@ def get_data_module(
                     batch_size=cfg.batch_size,
                     train_transforms=cfg.train_transforms,
                     val_size=val_size,
+                    **pmri_kwargs,
                 )
             return modules
         return PMRIDataModule(
@@ -97,6 +103,7 @@ def get_data_module(
             batch_size=cfg.batch_size,
             train_transforms=cfg.train_transforms,
             val_size=val_size,
+            **pmri_kwargs,
         )
             
 
@@ -109,10 +116,14 @@ class PMRIDataModule(L.LightningDataModule):
         batch_size: int = 32,
         train_transforms: str = 'global_transforms',
         val_size: float = 0.1,
+        non_empty_target: bool = True,    # False: keep slices without prostate (default unchanged: True)
+        legacy_resampling: bool = False,  # True: old buggy resampling, only for models trained before 2026-12-02
     ):
         super().__init__()
         self.data_dir = data_dir
         self.split = split
+        self.non_empty_target = bool(non_empty_target)
+        self.legacy_resampling = bool(legacy_resampling)
         self.batch_size = batch_size
         self.train_transforms = train_transforms
         self.val_size = val_size
@@ -123,23 +134,26 @@ class PMRIDataModule(L.LightningDataModule):
         # nothing to prepare for now. Data already downloaded
         pass
 
+    def _dataset_kwargs(self):
+        return dict(non_empty_target=self.non_empty_target, legacy_resampling=self.legacy_resampling)
+
     def setup(self, stage=None):
         # Fit / validation setup (split-only)
         if stage in ('fit', None):
             if self.dataset_train is None or self.dataset_val is None:
-                train_full = PMRIDataset.from_split(self.data_dir, self.split, 'train', include_meta=True)
+                train_full = PMRIDataset.from_split(self.data_dir, self.split, 'train', include_meta=True, **self._dataset_kwargs())
                 self.dataset_train, self.dataset_val = train_full.random_split(val_size=self.val_size)
 
         # Test / predict setup
         if stage in ('test', 'predict', None):
             # ensure train/val ready
             if self.dataset_train is None or self.dataset_val is None:
-                train_full = PMRIDataset.from_split(self.data_dir, self.split, 'train', include_meta=True)
+                train_full = PMRIDataset.from_split(self.data_dir, self.split, 'train', include_meta=True, **self._dataset_kwargs())
                 self.dataset_train, self.dataset_val = train_full.random_split(val_size=self.val_size)
 
             if self.dataset_test is None:
                 # Build test dataset from predefined split test sites
-                self.dataset_test = {f"{self.split}_test": PMRIDataset.from_split(self.data_dir, self.split, 'test', include_meta=True)}
+                self.dataset_test = {f"{self.split}_test": PMRIDataset.from_split(self.data_dir, self.split, 'test', include_meta=True, **self._dataset_kwargs())}
                         
 
 

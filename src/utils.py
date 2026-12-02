@@ -238,17 +238,45 @@ def build_checkpoint_filename(data_cfg: OmegaConf, unet_cfg: OmegaConf, now: Opt
     return f'{dataset_tag}_{split_tag}_dropout-{dropout_tag}_{ts}'
 
 
+def check_loader_version(path: Union[str, Path], *, dataset: str, legacy_resampling: bool, what: str = 'checkpoint') -> None:
+    """PMRI only: models trained with the fixed loader (2026-12-02) live under a `v2` folder
+    (pre-trained/v2/...), the old ones (buggy resampling, image/mask slice offset) directly under
+    pre-trained/. Refuse to combine a model with the other loader version."""
+    if path is None or str(dataset).lower() != 'pmri':
+        return
+    is_v2 = 'v2' in Path(path).resolve().parts
+    if is_v2 and legacy_resampling:
+        raise ValueError(f'{what} {path} was trained with the FIXED PMRI loader (folder v2), but '
+                         f'data.legacy_resampling=True. Drop ++data.legacy_resampling=True.')
+    if not is_v2 and not legacy_resampling:
+        raise ValueError(f'{what} {path} is not under a v2 folder, i.e. it was trained with the OLD PMRI '
+                         f'loader (before 2026-12-02). Evaluate it with ++data.legacy_resampling=True, or use '
+                         f'a model from pre-trained/v2/.')
+
+
+def results_subdir(data_cfg) -> str:
+    """'results/v2' for PMRI with the fixed loader (2026-12-02), else 'results'. Keeps new outputs apart
+    from the old ones: same file names (e.g. unet_eval_auto/pmri_<split>.pt) would otherwise overwrite
+    them, and folders such as results/latent_tta_* would mix old and new runs."""
+    if str(getattr(data_cfg, 'dataset', '')).lower() == 'pmri' and not bool(getattr(data_cfg, 'legacy_resampling', False)):
+        return 'results/v2'
+    return 'results'
+
+
 def find_unet_checkpoint(
     base_dir: Union[str, Path],
     *,
     dataset: str,
     split: str,
     dropout: Optional[Union[int, float, str]] = None,
-    newest: bool = True
+    newest: bool = True,
+    legacy_resampling: Optional[bool] = None,
 ):
     """
     Return newest checkpoint path matching dataset/split (+optional dropout).
     Pattern: dataset_split_dropout-XX_YYYY-MM-DD-HH-MM.ckpt
+    legacy_resampling: if given (cfg.data.legacy_resampling), the found PMRI checkpoint must belong to
+    the same loader version (see `check_loader_version`), otherwise a ValueError is raised.
     """
     base = Path(base_dir)
     dataset_tag = sanitize_tag(dataset)
@@ -269,4 +297,26 @@ def find_unet_checkpoint(
         return datetime.fromtimestamp(p.stat().st_mtime)
 
     candidates.sort(key=ts_key, reverse=True)
+    if legacy_resampling is not None:
+        check_loader_version(candidates[0], dataset=dataset, legacy_resampling=bool(legacy_resampling),
+                             what='U-Net checkpoint')
     return candidates[0] if newest else candidates
+
+
+def resolve_recorded_unet(meta: dict, base_dir: Union[str, Path], fallback: Optional[Union[str, Path]],
+                          what: str = 'model') -> Path:
+    """U-Net for a predictor / head: the one recorded in its metadata ('unet_checkpoint', searched by
+    file name in `base_dir`), not simply the newest. Models without a record (trained before
+    2026-12-02) fall back to `fallback` with a warning."""
+    rec = (meta or {}).get('unet_checkpoint')
+    if not rec:
+        if fallback is None:
+            raise FileNotFoundError(f'{what} records no U-Net and no fallback U-Net was found')
+        print(f'[warn] {what} records no U-Net (trained before 2026-12-02); using {Path(fallback).name}')
+        return Path(fallback)
+    cand = Path(base_dir) / Path(str(rec)).name
+    if not cand.exists():
+        raise FileNotFoundError(f'{what} was trained on U-Net {Path(str(rec)).name}, which is not in {base_dir}')
+    if fallback is not None and Path(fallback).name != cand.name:
+        print(f'[info] {what} was trained on U-Net {cand.name}; using it instead of the newest {Path(fallback).name}')
+    return cand

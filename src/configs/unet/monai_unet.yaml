@@ -1,6 +1,6 @@
 # variables effected by dataset
 out_channels: 4
-checkpoint_dir: pre-trained/monai-unets/
+checkpoint_dir: pre-trained/v2/monai-unets/  # old (buggy-loader) U-Nets: pre-trained/monai-unets/ + ++data.legacy_resampling=True
 checkpoint_path: "" 
 
 # variables not effected by dataset

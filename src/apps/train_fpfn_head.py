@@ -8,7 +8,7 @@ results/<trainer.result_dir>/<ckpt name>/eval_data.pkl.
 
     python train_fpfn_head.py +train=True +test=True +data=pmri ++data.split=promise12 \
         +unet=monai_unet ++unet.out_channels=1 +model=fpfn_head ++model.name=fpfn_0 \
-        +trainer=score_predictor_trainer ++trainer.model_checkpoint.dirpath=pre-trained/fpfn-heads
+        +trainer=score_predictor_trainer ++trainer.model_checkpoint.dirpath=pre-trained/v2/fpfn-heads
 """
 import sys, os
 import pickle as pkl
@@ -20,7 +20,7 @@ from omegaconf import OmegaConf
 sys.path.append('../')
 from data_utils import get_data_module
 from model.unet import get_unet_module
-from utils import find_unet_checkpoint
+from utils import find_unet_checkpoint, results_subdir
 from model.score_adapter import get_score_prediction_module_trainer
 from model.fpfn_head import get_fpfn_prediction_module, summary_metrics
 
@@ -32,7 +32,7 @@ def main(cfg):
     base_dir = os.path.join(cfg.trainer.root_dir, cfg.unet.checkpoint_dir)
     unet_ckpt = find_unet_checkpoint(
         base_dir, dataset=cfg.data.dataset, split=cfg.data.split,
-        dropout=getattr(cfg.unet, 'dropout', None), newest=True,
+        dropout=getattr(cfg.unet, 'dropout', None), newest=True, legacy_resampling=getattr(cfg.data, 'legacy_resampling', False),
     )
     if unet_ckpt is None:
         raise FileNotFoundError(f"No UNet checkpoint in {base_dir} for {cfg.data.dataset}/{cfg.data.split}")
@@ -46,6 +46,7 @@ def main(cfg):
     metadata = OmegaConf.to_container(cfg.model)
     metadata['unet_checkpoint'] = str(unet_ckpt)
     metadata['data_split'] = str(cfg.data.split)
+    metadata['legacy_resampling'] = bool(getattr(cfg.data, 'legacy_resampling', False))  # which PMRI loader
 
     ckpt = None
     if not cfg.train:
@@ -77,7 +78,7 @@ def main(cfg):
             print(f'[{key}] ' + '  '.join(f'{k} {v:.3f}' for k, v in outs['summary'].items()))
 
         model_name = os.path.basename(ckpt).replace('0.', '0-').split('.ckpt')[0]
-        save_dir = os.path.join(cfg.trainer.root_dir, 'results', cfg.trainer.result_dir, model_name)
+        save_dir = os.path.join(cfg.trainer.root_dir, results_subdir(cfg.data), cfg.trainer.result_dir, model_name)
         os.makedirs(save_dir, exist_ok=True)
         with open(os.path.join(save_dir, 'eval_data.pkl'), 'wb') as f:
             pkl.dump({

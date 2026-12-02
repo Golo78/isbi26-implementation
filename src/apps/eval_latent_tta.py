@@ -106,7 +106,7 @@ from tqdm import tqdm
 sys.path.append("../")
 from data_utils import get_data_module
 from model.unet import get_unet_module
-from utils import find_unet_checkpoint
+from utils import find_unet_checkpoint, check_loader_version, resolve_recorded_unet, results_subdir
 from model.score_adapter import get_score_prediction_module
 from model.latent_adapter import (
     LOGITS_SITE,
@@ -431,29 +431,8 @@ def main(cfg):
     datamodule = get_data_module(cfg=cfg.data)
     datamodule.setup("test")
 
-    # ---- segmentation network -------------------------------------------------------
-    # init model
-    # Resolve UNet checkpoint by dataset + split (+optional dropout)
-    base_dir = os.path.join(cfg.trainer.root_dir, cfg.unet.checkpoint_dir)
-    ckpt_path = find_unet_checkpoint(
-        base_dir,
-        dataset=cfg.data.dataset,
-        split=cfg.data.split,
-        dropout=getattr(cfg.unet, "dropout", None),
-        newest=True,
-    )
-    if ckpt_path is None:
-        raise FileNotFoundError(
-            f"No UNet checkpoint found in {base_dir} for dataset={cfg.data.dataset} split={cfg.data.split}"
-        )
-    cfg.unet.checkpoint_path = str(ckpt_path)
-    unet = get_unet_module(
-        cfg=cfg.unet,
-        metadata=OmegaConf.to_container(cfg.unet),
-        load_from_checkpoint=True,
-    ).model
-
-    # ---- confidence predictor -------------------------------------------------------
+    # ---- confidence predictor (first: it names the U-Net it was trained on) --------------
+    legacy = bool(getattr(cfg.data, "legacy_resampling", False))
     sp_ckpt = getattr(cfg, "ckpt_path", None)
     if not sp_ckpt:
         sp_ckpt = find_score_predictor_checkpoint(
@@ -464,16 +443,43 @@ def main(cfg):
             subdir=str(getattr(cfg, "ckpt_subdir", "") or ""),
         )
     print(f"[info] score predictor: {os.path.basename(sp_ckpt)}")
-
-    # The head was trained on either pre- or post-norm swivel features.  Building the
-    # wrapper with the other placement loads fine but feeds the head the wrong features,
-    # so the checkpoint's own setting is authoritative.
+    check_loader_version(sp_ckpt, dataset=cfg.data.dataset, legacy_resampling=legacy, what="score predictor")
     ckpt_meta = (
         torch.load(str(sp_ckpt), map_location="cpu", weights_only=False)
         .get("hyper_parameters", {})
         .get("metadata")
         or {}
     )
+    if "legacy_resampling" in ckpt_meta and bool(ckpt_meta["legacy_resampling"]) != legacy:
+        raise ValueError(f"score predictor was trained with legacy_resampling={ckpt_meta['legacy_resampling']}, "
+                         f"evaluating with data.legacy_resampling={legacy}")
+    if ckpt_meta.get("data_split") not in (None, str(cfg.data.split)):
+        raise ValueError(f"score predictor trained on split {ckpt_meta['data_split']!r}, evaluating {cfg.data.split!r}")
+
+    # ---- segmentation network -------------------------------------------------------
+    # The U-Net recorded in the predictor's metadata (new models); old predictors record none and
+    # fall back to the newest U-Net for dataset + split (+optional dropout) in unet.checkpoint_dir.
+    base_dir = os.path.join(cfg.trainer.root_dir, cfg.unet.checkpoint_dir)
+    newest_unet = find_unet_checkpoint(
+        base_dir,
+        dataset=cfg.data.dataset,
+        split=cfg.data.split,
+        dropout=getattr(cfg.unet, "dropout", None),
+        newest=True, legacy_resampling=legacy,
+    )
+    ckpt_path = resolve_recorded_unet(ckpt_meta, base_dir, newest_unet, what="score predictor")
+    check_loader_version(ckpt_path, dataset=cfg.data.dataset, legacy_resampling=legacy, what="U-Net checkpoint")
+    print(f"[info] U-Net: {os.path.basename(str(ckpt_path))}")
+    cfg.unet.checkpoint_path = str(ckpt_path)
+    unet = get_unet_module(
+        cfg=cfg.unet,
+        metadata=OmegaConf.to_container(cfg.unet),
+        load_from_checkpoint=True,
+    ).model
+
+    # The head was trained on either pre- or post-norm swivel features.  Building the
+    # wrapper with the other placement loads fine but feeds the head the wrong features,
+    # so the checkpoint's own setting is authoritative.
     ckpt_placement = ckpt_meta.get("hook_placement", "pre")
     if str(getattr(cfg.model, "hook_placement", "pre")) != ckpt_placement:
         print(
@@ -516,14 +522,14 @@ def main(cfg):
                     raise ValueError("set tta.fpfn_head_name (cannot derive it from ckpt_name)")
                 fpfn_head_name = f"fpfn_{k}"
             fpfn_head_ckpt = find_fpfn_head_checkpoint(
-                os.path.join(cfg.trainer.root_dir, str(getattr(cfg.tta, "fpfn_head_dir", "pre-trained/fpfn-heads"))),
+                os.path.join(cfg.trainer.root_dir, str(getattr(cfg.tta, "fpfn_head_dir", "pre-trained/v2/fpfn-heads"))),
                 dataset=cfg.data.dataset, split=cfg.data.split, name=str(fpfn_head_name),
             )
         fpfn_head_ckpt_fn = getattr(cfg.tta, "fpfn_head_ckpt_fn", None)
         fpfn_head_name_fn = getattr(cfg.tta, "fpfn_head_name_fn", None)
         if fpfn_head_name_fn and not fpfn_head_ckpt_fn:
             fpfn_head_ckpt_fn = find_fpfn_head_checkpoint(
-                os.path.join(cfg.trainer.root_dir, str(getattr(cfg.tta, "fpfn_head_dir", "pre-trained/fpfn-heads"))),
+                os.path.join(cfg.trainer.root_dir, str(getattr(cfg.tta, "fpfn_head_dir", "pre-trained/v2/fpfn-heads"))),
                 dataset=cfg.data.dataset, split=cfg.data.split, name=str(fpfn_head_name_fn),
             )
         loaded = []
@@ -532,10 +538,12 @@ def main(cfg):
             if meta.get("data_split") not in (None, str(cfg.data.split)):
                 raise ValueError(f"FP/FN head trained on split {meta['data_split']!r}, "
                                  f"evaluating {cfg.data.split!r}")
+            check_loader_version(path, dataset=cfg.data.dataset, legacy_resampling=legacy, what="FP/FN head")
             head_unet = os.path.basename(str(meta.get("unet_checkpoint", "")))
             if head_unet and head_unet != os.path.basename(str(ckpt_path)):
-                print(f"[warn] FP/FN head was trained on U-Net {head_unet}, "
-                      f"evaluating with {os.path.basename(str(ckpt_path))}")
+                # the head reads the U-Net's features: another U-Net gives it features it never saw
+                raise ValueError(f"FP/FN head was trained on U-Net {head_unet}, but the score predictor's "
+                                 f"U-Net is {os.path.basename(str(ckpt_path))}")
             loaded.append((module, meta))
         fpfn_module, fpfn_meta = loaded[0]
         attach_fpfn_head(wrapper, fpfn_module, loaded[1][0] if len(loaded) > 1 else None)
@@ -1039,7 +1047,7 @@ def main(cfg):
     model_name = os.path.basename(str(sp_ckpt)).replace("0.", "0-").split(".ckpt")[0]
     save_dir = os.path.join(
         cfg.trainer.root_dir,
-        "results",
+        results_subdir(cfg.data),
         str(getattr(cfg.trainer, "result_dir", "latent_tta")),
         model_name,
     )

@@ -1,5 +1,5 @@
 root_dir: '../../'
-ckpt_dir: 'pre-trained/score-predictors/'
+ckpt_dir: 'pre-trained/v2/score-predictors/'  # old models: pre-trained/score-predictors/
 # ckpt_name: 'mnmv2-siemens-global_transforms-09-48_12-12-2024_adversarial.ckpt'
 limit_train_batches: 100
 max_epochs: 150
@@ -9,7 +9,7 @@ max_epochs: 150
 #   mode: 'min'
 model_checkpoint:
   save_top_k: 1
-  dirpath: 'pre-trained/score-predictors'
+  dirpath: 'pre-trained/v2/score-predictors'  # train_score_predictor.sh adds the subfolder
   # monitor: 'epoch'
   # mode: 'max'
   # monitor: 'unet_adv_vs_predictor_adv'

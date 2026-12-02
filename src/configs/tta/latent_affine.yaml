@@ -64,7 +64,7 @@ fpfn_fn_weight: 1.0
 #             ckpt_name cleanHalf_<k>), or given directly as fpfn_head_ckpt.
 # A head named with source=oracle is only evaluated along the run (fp_pred / fn_pred).
 fpfn_source: oracle
-fpfn_head_dir: pre-trained/fpfn-heads
+fpfn_head_dir: pre-trained/v2/fpfn-heads  # old heads: pre-trained/fpfn-heads
 fpfn_head_name: null
 fpfn_head_ckpt: null
 # separate FP / FN heads (count_output fp / fn): fpfn_head_name / fpfn_head_ckpt is the FP-only

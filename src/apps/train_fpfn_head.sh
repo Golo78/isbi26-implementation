@@ -4,7 +4,7 @@ set -euo pipefail
 #
 # Same data, U-Net checkpoints, batch size and epoch budget as the score predictors
 # (train_score_predictor.sh), so head k can be paired with score predictor cleanHalf_k.
-# Checkpoints: pre-trained/fpfn-heads/pmri_<split>_fpfn_predictor-adversarial-location_mse-fpfn_<k>_<date>_val-*.ckpt
+# Checkpoints: pre-trained/v2/fpfn-heads/pmri_<split>_fpfn_predictor-adversarial-location_mse-fpfn_<k>_<date>_val-*.ckpt
 # Evaluation:  results/fpfn_head/<ckpt name>/eval_data.pkl
 #
 # Environment overrides
@@ -56,7 +56,7 @@ LOGGING=${LOGGING:-True}
 TRAIN=${TRAIN:-True}
 TEST=${TEST:-True}
 BATCH_SIZE=${BATCH_SIZE:-30}
-CKPT_DIR=${CKPT_DIR:-pre-trained/fpfn-heads}
+CKPT_DIR=${CKPT_DIR:-pre-trained/v2/fpfn-heads}  # v2 = fixed PMRI loader (old heads: pre-trained/fpfn-heads)
 RESULT_DIR=${RESULT_DIR:-fpfn_head}
 
 cd "$(dirname "$0")"

@@ -37,7 +37,7 @@ from tqdm import tqdm
 sys.path.append("../")
 from data_utils import get_data_module
 from model.unet import get_unet_module
-from utils import find_unet_checkpoint
+from utils import find_unet_checkpoint, results_subdir
 from model.score_adapter import get_score_prediction_module
 from model.calibration import interval_report, format_interval_report
 
@@ -67,7 +67,7 @@ def main(cfg):
         dataset=cfg.data.dataset,
         split=cfg.data.split,
         dropout=getattr(cfg.unet, "dropout", None),
-        newest=True,
+        newest=True, legacy_resampling=getattr(cfg.data, 'legacy_resampling', False),
     )
     if ckpt_path is None:
         raise FileNotFoundError(
@@ -152,7 +152,7 @@ def main(cfg):
     model_name = os.path.basename(str(sp_ckpt)).replace("0.", "0-").split(".ckpt")[0]
     save_dir = os.path.join(
         cfg.trainer.root_dir,
-        "results",
+        results_subdir(cfg.data),
         str(getattr(cfg.trainer, "result_dir", "kappa_bounds")),
         model_name,
     )

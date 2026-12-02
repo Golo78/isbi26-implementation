@@ -3,7 +3,7 @@ set -euo pipefail
 # Train + evaluate the error-map head (model/error_map_head.py).
 # Same data, U-Net checkpoints, batch size, epochs, adversary schedule and checkpointing as the
 # FP/FN heads (train_fpfn_head.sh) with the gt_frac adversary.
-# Checkpoints: pre-trained/error-map-heads/pmri_<split>_errmap_predictor-adversarial-location_ce-<NAME>_<k>_<date>_val-*.ckpt
+# Checkpoints: pre-trained/v2/error-map-heads/pmri_<split>_errmap_predictor-adversarial-location_ce-<NAME>_<k>_<date>_val-*.ckpt
 # Evaluation:  results/error_map_head/<ckpt name>/eval_data.pkl
 #
 # Environment overrides
@@ -39,7 +39,7 @@ LOGGING=${LOGGING:-True}
 TRAIN=${TRAIN:-True}
 TEST=${TEST:-True}
 BATCH_SIZE=${BATCH_SIZE:-30}
-CKPT_DIR=${CKPT_DIR:-pre-trained/error-map-heads}
+CKPT_DIR=${CKPT_DIR:-pre-trained/v2/error-map-heads}  # v2 = fixed PMRI loader (old heads: pre-trained/error-map-heads)
 RESULT_DIR=${RESULT_DIR:-error_map_head}
 
 cd "$(dirname "$0")"

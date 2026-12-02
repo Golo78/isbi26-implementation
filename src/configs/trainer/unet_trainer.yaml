@@ -7,7 +7,7 @@ early_stopping:
   # infered: patience
 model_checkpoint:
   save_top_k: 1
-  dirpath: '../../pre-trained/monai-unets'
+  dirpath: '../../pre-trained/v2/monai-unets'  # v2 = PMRI loader fixed 2026-12-02; old U-Nets: pre-trained/monai-unets
   monitor: 'val_loss'
   # infered: filename
 logging: True

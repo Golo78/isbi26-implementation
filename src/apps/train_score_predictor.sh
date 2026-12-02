@@ -48,6 +48,11 @@ PREDICTION_HEAD=True
 HIDDEN_DIM=64
 SWIVELS='first-embedding-last'
 HOOK_PLACEMENT=${HOOK_PLACEMENT:-pre}  # pre = swivel input (pre-InstanceNorm), post = swivel output (post-norm)
+# Checkpoint folder (relative to the repo root). v2 = models trained with the fixed PMRI loader
+# (2026-12-02); the old models stay in pre-trained/score-predictors/<subfolder>. The subfolder follows the
+# naming that eval_latent_tta.sh expects (CKPT_SUBDIR), so no manual moving is needed.
+if [ "$HOOK_PLACEMENT" = "post" ]; then _SP_SUBDIR=post-norm_with_logits; else _SP_SUBDIR=pre_norm_with_logits; fi
+CKPT_DIR=${CKPT_DIR:-pre-trained/v2/score-predictors/$_SP_SUBDIR}
 CKPT_NAME=''
 
 ITERATIONS='0 1 2 3 4'
@@ -138,6 +143,7 @@ for ITER in ${ITERATIONS:-0}; do
                     ++trainer.max_epochs="$N_EPOCHS" \
                     ++trainer.logging="$LOGGING" \
                     ++trainer.enable_train_loss_ckpt="$TRAIN_LOSS_CKPT" \
+                    ++trainer.model_checkpoint.dirpath="$CKPT_DIR" \
                     ++trainer.result_dir="new_adversarial_strategy" \
                     ++trainer.ckpt_name="$CKPT_NAME"
             done
