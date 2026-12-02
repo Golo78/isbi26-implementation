@@ -90,45 +90,60 @@ def main(cfg):
 
     datamodule.setup('test')
     test_loaders = datamodule.test_dataloader()
-    # Ensure we can iterate: expected dict from PMRIDataModule / others
-    if isinstance(test_loaders, dict):
-        loader_keys = list(test_loaders.keys())
-        loader_list = [test_loaders[k] for k in loader_keys]
-        predictions = trainer.predict(model, loader_list)
-        # Aggregate metrics assuming each item in predictions is a list of dicts
-        metrics_clean = {}
-        for key, pred_batches in zip(loader_keys, predictions):
-            # pred_batches: list[dict[str, Tensor]]
-            if not pred_batches:
-                continue
-            aggregated = {}
-            for k in pred_batches[0].keys():
-                try:
-                    aggregated[k] = torch.cat([b[k] for b in pred_batches if k in b], dim=0)
-                except Exception:
-                    # Fallback: store list if cat not possible
-                    aggregated[k] = [b[k] for b in pred_batches if k in b]
-            metrics_clean[key] = aggregated
-    else:
-        predictions = trainer.predict(model, test_loaders)
-        # predictions: list of dicts -> consolidate
-        metrics_clean = {}
-        if predictions:
-            for k in predictions[0].keys():
-                try:
-                    metrics_clean[k] = torch.cat([b[k] for b in predictions if k in b], dim=0)
-                except Exception:
-                    metrics_clean[k] = [b[k] for b in predictions if k in b]
 
-    # Save metrics
-    results_dir = Path('../..') / results_subdir(cfg.data) / 'unet_eval_auto'  # v2 must not overwrite the old files
-    results_dir.mkdir(parents=True, exist_ok=True)
-    # Name file by dataset + split
-    tag = split
-    seed_tag = f"_seed-{int(seed)}" if seed is not None else ""
-    outfile = results_dir / f"{data_cfg.dataset}_{tag}{seed_tag}.pt"
-    torch.save(metrics_clean, outfile)
-    print(f"[INFO] Saved evaluation metrics to {outfile}")
+    def evaluate(ckpt_path=None):
+        """trainer.predict on all test loaders; ckpt_path=None uses the weights in memory."""
+        # Ensure we can iterate: expected dict from PMRIDataModule / others
+        if isinstance(test_loaders, dict):
+            loader_keys = list(test_loaders.keys())
+            loader_list = [test_loaders[k] for k in loader_keys]
+            predictions = trainer.predict(model, loader_list, ckpt_path=ckpt_path)
+            # Aggregate metrics assuming each item in predictions is a list of dicts
+            metrics_clean = {}
+            for key, pred_batches in zip(loader_keys, predictions):
+                # pred_batches: list[dict[str, Tensor]]
+                if not pred_batches:
+                    continue
+                aggregated = {}
+                for k in pred_batches[0].keys():
+                    try:
+                        aggregated[k] = torch.cat([b[k] for b in pred_batches if k in b], dim=0)
+                    except Exception:
+                        # Fallback: store list if cat not possible
+                        aggregated[k] = [b[k] for b in pred_batches if k in b]
+                metrics_clean[key] = aggregated
+        else:
+            predictions = trainer.predict(model, test_loaders, ckpt_path=ckpt_path)
+            # predictions: list of dicts -> consolidate
+            metrics_clean = {}
+            if predictions:
+                for k in predictions[0].keys():
+                    try:
+                        metrics_clean[k] = torch.cat([b[k] for b in predictions if k in b], dim=0)
+                    except Exception:
+                        metrics_clean[k] = [b[k] for b in predictions if k in b]
+        return metrics_clean
+
+    def save(metrics_clean, folder):
+        results_dir = Path('../..') / results_subdir(cfg.data) / folder  # v2 must not overwrite the old files
+        results_dir.mkdir(parents=True, exist_ok=True)
+        # Name file by dataset + split
+        seed_tag = f"_seed-{int(seed)}" if seed is not None else ""
+        outfile = results_dir / f"{data_cfg.dataset}_{split}{seed_tag}.pt"
+        torch.save(metrics_clean, outfile)
+        print(f"[INFO] Saved evaluation metrics to {outfile}")
+
+    if load_from_checkpoint:
+        # the loaded checkpoint IS the best one (ModelCheckpoint keeps only the best, save_top_k=1)
+        save(evaluate(), 'unet_eval_auto')
+    else:
+        # After fit the model in memory holds the LAST epoch (early stopping ends `patience` epochs after
+        # the best one), but only the best checkpoint is kept and used by everything downstream.
+        # Evaluate both: last epoch -> unet_eval_auto_last_epoch, best checkpoint -> unet_eval_auto.
+        save(evaluate(), 'unet_eval_auto_last_epoch')
+        best = trainer.checkpoint_callback.best_model_path
+        print(f"[INFO] Evaluating best checkpoint {best}")
+        save(evaluate(ckpt_path=best), 'unet_eval_auto')
 
 
 if __name__ == '__main__':
