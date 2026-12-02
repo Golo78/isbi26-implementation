@@ -235,7 +235,9 @@ def build_checkpoint_filename(data_cfg: OmegaConf, unet_cfg: OmegaConf, now: Opt
     split_tag = _compute_split_tag(data_cfg)
     dropout_tag = _format_dropout_tag(getattr(unet_cfg, 'dropout', None))
     ts = (now or datetime.now()).strftime('%Y-%m-%d-%H-%M')
-    return f'{dataset_tag}_{split_tag}_dropout-{dropout_tag}_{ts}'
+    seed = getattr(unet_cfg, 'seed', None)
+    seed_tag = f'_seed-{int(seed)}' if seed is not None else ''   # extra U-Net seeds; the main run has none
+    return f'{dataset_tag}_{split_tag}_dropout-{dropout_tag}{seed_tag}_{ts}'
 
 
 def check_loader_version(path: Union[str, Path], *, dataset: str, legacy_resampling: bool, what: str = 'checkpoint') -> None:
@@ -271,19 +273,26 @@ def find_unet_checkpoint(
     dropout: Optional[Union[int, float, str]] = None,
     newest: bool = True,
     legacy_resampling: Optional[bool] = None,
+    seed: Optional[int] = None,
 ):
     """
     Return newest checkpoint path matching dataset/split (+optional dropout).
     Pattern: dataset_split_dropout-XX_YYYY-MM-DD-HH-MM.ckpt
     legacy_resampling: if given (cfg.data.legacy_resampling), the found PMRI checkpoint must belong to
     the same loader version (see `check_loader_version`), otherwise a ValueError is raised.
+    seed: None (default) = the main U-Net (file name without `_seed-`); an int = the extra U-Net trained
+    with ++unet.seed=<int> (`..._dropout-XX_seed-<int>_<date>.ckpt`).
     """
     base = Path(base_dir)
     dataset_tag = sanitize_tag(dataset)
     split_tag = sanitize_tag(split)
     dtag = _format_dropout_tag(dropout) if dropout is not None else '*'
-    pattern = f'{dataset_tag}_{split_tag}_dropout-{dtag}_*.ckpt'
-    candidates = list(base.glob(pattern))
+    if seed is None:
+        pattern = f'{dataset_tag}_{split_tag}_dropout-{dtag}_*.ckpt'
+        candidates = [p for p in base.glob(pattern) if '_seed-' not in p.name]
+    else:
+        pattern = f'{dataset_tag}_{split_tag}_dropout-{dtag}_seed-{int(seed)}_*.ckpt'
+        candidates = list(base.glob(pattern))
     if not candidates:
         return None
 

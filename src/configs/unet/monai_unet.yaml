@@ -14,6 +14,7 @@ patience: 5
 norm: instance
 hausdorff_sigma: 1.6761
 dropout: 0.1
+seed: null   # extra U-Net seeds: ++unet.seed=<int> -> file ..._dropout-01_seed-<int>_<date>.ckpt; null = main U-Net
 
 # infered
 # channels: [n_filters_init * 2 ** i for i in range(depth)]

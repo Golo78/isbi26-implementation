@@ -34,7 +34,7 @@ def main(cfg):
         dataset=cfg.data.dataset,
         split=cfg.data.split,
         dropout=getattr(cfg.unet, 'dropout', None),
-        newest=True, legacy_resampling=getattr(cfg.data, 'legacy_resampling', False)
+        newest=True, legacy_resampling=getattr(cfg.data, 'legacy_resampling', False), seed=getattr(cfg.unet, 'seed', None)
     )
     if ckpt_path is None:
         raise FileNotFoundError(f"No UNet checkpoint found in {base_dir} for dataset={cfg.data.dataset} split={cfg.data.split}")

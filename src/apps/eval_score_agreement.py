@@ -91,7 +91,7 @@ def main(cfg):
         dataset=dataset,
         split=split,
         dropout=getattr(unet_cfg, 'dropout', None),
-        newest=True, legacy_resampling=getattr(cfg.data, 'legacy_resampling', False)
+        newest=True, legacy_resampling=getattr(cfg.data, 'legacy_resampling', False), seed=getattr(unet_cfg, 'seed', None)
     )
     if ckpt_path is None:
         raise FileNotFoundError(f"No UNet checkpoint found in {base_dir} for dataset={dataset} split={split}")

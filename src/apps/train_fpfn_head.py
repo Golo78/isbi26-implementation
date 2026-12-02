@@ -32,7 +32,7 @@ def main(cfg):
     base_dir = os.path.join(cfg.trainer.root_dir, cfg.unet.checkpoint_dir)
     unet_ckpt = find_unet_checkpoint(
         base_dir, dataset=cfg.data.dataset, split=cfg.data.split,
-        dropout=getattr(cfg.unet, 'dropout', None), newest=True, legacy_resampling=getattr(cfg.data, 'legacy_resampling', False),
+        dropout=getattr(cfg.unet, 'dropout', None), newest=True, legacy_resampling=getattr(cfg.data, 'legacy_resampling', False), seed=getattr(cfg.unet, 'seed', None),
     )
     if unet_ckpt is None:
         raise FileNotFoundError(f"No UNet checkpoint in {base_dir} for {cfg.data.dataset}/{cfg.data.split}")

@@ -39,6 +39,10 @@ It is fixed in `PMRIDataset._load_data`; all models trained with the fixed loade
 - Outputs of runs with the fixed loader go to `results/v2/` (same subfolders as before, e.g.
   `results/v2/unet_eval_auto/`, `results/v2/<RESULT_DIR>/`), so they neither overwrite the old files nor mix
   with old runs in the same folder (`utils.results_subdir`). Runs with `legacy_resampling=True` still write to `results/`.
+- Extra U-Net seeds: `EXTRA='++unet.seed=<n>' ./train_unet_per_split.sh` writes
+  `..._dropout-01_seed-<n>_<date>.ckpt` (and `unet_eval_auto/pmri_<split>_seed-<n>.pt`); the validation cases
+  are the same for every seed. Without `++unet.seed` all scripts use the main U-Net (file name without `_seed-`);
+  with it they use that seed's U-Net.
 
 ## Training 
 UNet training and eval:

@@ -48,7 +48,7 @@ def main(cfg):
             dataset=data_cfg.dataset,
             split=split,
             dropout=getattr(cfg.unet, 'dropout', None),
-            newest=True, legacy_resampling=getattr(data_cfg, 'legacy_resampling', False)
+            newest=True, legacy_resampling=getattr(data_cfg, 'legacy_resampling', False), seed=getattr(cfg.unet, 'seed', None)
         )
 
     if ckpt_path is not None:
@@ -58,6 +58,17 @@ def main(cfg):
     else:
         load_from_checkpoint = False
         print(f"[INFO] No checkpoint found in {ckpt_dir}; training from scratch")
+
+    # Extra U-Net seeds (++unet.seed=<int>): set up the data FIRST -- random_split calls
+    # torch.manual_seed(0), so the validation cases stay the same for every seed -- and only then seed
+    # weight init, dropout and shuffling. The main run (seed null) keeps the old behaviour (unseeded).
+    # The augmentation workers (MultiThreadedAugmenter, seeds=None) are not seeded, so runs are not
+    # bit-reproducible; the seed only makes the runs differ in a controlled, recorded way.
+    seed = getattr(cfg.unet, 'seed', None)
+    if seed is not None:
+        datamodule.setup('fit')
+        L.seed_everything(int(seed), workers=True)
+        print(f"[INFO] U-Net seed {int(seed)}")
 
     model = get_unet_module(
         cfg=cfg.unet,
@@ -114,7 +125,8 @@ def main(cfg):
     results_dir.mkdir(parents=True, exist_ok=True)
     # Name file by dataset + split
     tag = split
-    outfile = results_dir / f"{data_cfg.dataset}_{tag}.pt"
+    seed_tag = f"_seed-{int(seed)}" if seed is not None else ""
+    outfile = results_dir / f"{data_cfg.dataset}_{tag}{seed_tag}.pt"
     torch.save(metrics_clean, outfile)
     print(f"[INFO] Saved evaluation metrics to {outfile}")
 

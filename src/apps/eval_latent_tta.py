@@ -465,7 +465,7 @@ def main(cfg):
         dataset=cfg.data.dataset,
         split=cfg.data.split,
         dropout=getattr(cfg.unet, "dropout", None),
-        newest=True, legacy_resampling=legacy,
+        newest=True, legacy_resampling=legacy, seed=getattr(cfg.unet, "seed", None),
     )
     ckpt_path = resolve_recorded_unet(ckpt_meta, base_dir, newest_unet, what="score predictor")
     check_loader_version(ckpt_path, dataset=cfg.data.dataset, legacy_resampling=legacy, what="U-Net checkpoint")
