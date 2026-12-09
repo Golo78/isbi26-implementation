@@ -91,8 +91,14 @@ def main(cfg):
                 train_best_ckpt = matches[0]
         else:
             train_best_ckpt = None
+        # Last-epoch checkpoint (trainer.save_last_ckpt): the callback with monitor=None
+        last_ckpt = None
+        for cb in trainer.checkpoint_callbacks:
+            if cb is not trainer.checkpoint_callback and getattr(cb, 'monitor', 'x') is None:
+                last_ckpt = cb.best_model_path or None
     else:
         train_best_ckpt = None
+        last_ckpt = None
 
     # test
     if cfg.test:
@@ -102,6 +108,8 @@ def main(cfg):
             eval_ckpts.append(('val', ckpt))
         if train_best_ckpt is not None and os.path.exists(train_best_ckpt):
             eval_ckpts.append(('train', train_best_ckpt))
+        if last_ckpt is not None and os.path.exists(last_ckpt):
+            eval_ckpts.append(('last', last_ckpt))
 
         for tag, ckpt_path in eval_ckpts:
             prediction = trainer.predict(

@@ -44,6 +44,12 @@ else
 fi
 
 
+# LR schedule and checkpoint selection (audit 2026-12-09). Defaults keep the old behaviour.
+LR_SCHEDULE=${LR_SCHEDULE:-plateau}        # plateau | const_cosine
+LR_CONST_EPOCHS=${LR_CONST_EPOCHS:-90}     # const_cosine: constant LR until this epoch
+LR_FINAL=${LR_FINAL:-3.16e-7}              # const_cosine: LR in the last epoch
+SAVE_LAST_CKPT=${SAVE_LAST_CKPT:-False}    # True: keep the last epoch too (next to best val_loss)
+
 PREDICTION_HEAD=True
 HIDDEN_DIM=64
 SWIVELS='first-embedding-last'
@@ -55,7 +61,7 @@ if [ "$HOOK_PLACEMENT" = "post" ]; then _SP_SUBDIR=post-norm_with_logits; else _
 CKPT_DIR=${CKPT_DIR:-pre-trained/v2/score-predictors/$_SP_SUBDIR}
 CKPT_NAME=''
 
-ITERATIONS='0 1 2 3 4'
+ITERATIONS=${ITERATIONS:-'0 1 2 3 4'}  # e.g. ITERATIONS=0 for one predictor (cleanHalf_0)
 
 for ITER in ${ITERATIONS:-0}; do
     echo "Running iteration: $ITER"
@@ -138,6 +144,10 @@ for ITER in ${ITERATIONS:-0}; do
                     ++model.layers="$LAYERS" \
                     ++model.swivels="$SWIVELS" \
                     ++model.hook_placement="$HOOK_PLACEMENT" \
+                    ++model.lr_schedule="$LR_SCHEDULE" \
+                    ++model.lr_const_epochs="$LR_CONST_EPOCHS" \
+                    ++model.lr_final="$LR_FINAL" \
+                    ++trainer.save_last_ckpt="$SAVE_LAST_CKPT" \
                     +trainer=score_predictor_trainer \
                     ++trainer.limit_train_batches="$N_BATCHES" \
                     ++trainer.max_epochs="$N_EPOCHS" \
@@ -145,7 +155,7 @@ for ITER in ${ITERATIONS:-0}; do
                     ++trainer.enable_train_loss_ckpt="$TRAIN_LOSS_CKPT" \
                     ++trainer.model_checkpoint.dirpath="$CKPT_DIR" \
                     ++trainer.result_dir="new_adversarial_strategy" \
-                    ++trainer.ckpt_name="$CKPT_NAME"
+                    ++trainer.ckpt_name="$CKPT_NAME" ${EXTRA:-}   # EXTRA: more Hydra overrides, e.g. EXTRA='++unet.seed=1' (with NAME_OVERRIDE)
             done
             done
             echo "Completed Dataset $DATA"

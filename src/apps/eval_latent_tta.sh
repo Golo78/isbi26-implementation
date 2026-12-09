@@ -9,6 +9,7 @@ set -euo pipefail
 #   SPLITS          Space-separated split tags (overrides per-dataset defaults)
 #   CKPT_NAME       Substring selecting the score predictor (e.g. cleanHalf_0)
 #   CKPT_SUBDIR     Subdirectory under pre-trained/v2/score-predictors (trainer.ckpt_dir)
+#   CKPT_KIND       auto | val | last: which checkpoint of the run (auto prefers _val- over _last-)
 #                   (use score-predictors-using-logits for the logits variant)
 #   ADAPT_SITES     Python list of adn.N indices, e.g. "[0,17]"
 #   MAX_STEPS       Ascent steps (default 20)
@@ -47,6 +48,7 @@ CUDA_DEVICE=${CUDA_DEVICE:-0}
 DATASETS=${DATASETS:-"pmri"}
 CKPT_NAME=${CKPT_NAME:-cleanHalf_0}
 CKPT_SUBDIR=${CKPT_SUBDIR:-pre_norm_with_logits}
+CKPT_KIND=${CKPT_KIND:-auto}  # auto | val (best val_loss) | last (last epoch, trainer.save_last_ckpt)
 ADAPT_SITES=${ADAPT_SITES:-"[0,17]"}
 MAX_STEPS=${MAX_STEPS:-20}
 STOP_RULE=${STOP_RULE:-fixed-steps}
@@ -142,6 +144,7 @@ for DATA in ${DATASETS}; do
             ++max_batches="$MAX_BATCHES" \
             ++ckpt_name="$CKPT_NAME" \
             ++ckpt_subdir="$CKPT_SUBDIR" \
+            ++ckpt_kind="$CKPT_KIND" \
             ++include_train="$INCLUDE_TRAIN"
         echo "Completed $DATA/$SPLIT"
     done

@@ -12,6 +12,11 @@ lr: 0.0000316 #0.0000316
 swivels: 17  # 'all', 'ConfidNet'19
 hook_placement: 'pre'  # 'pre' = swivel INPUT (pre-InstanceNorm, default), 'post' = swivel OUTPUT (post-norm)
 patience: 20
+# LR schedule: 'plateau' (ReduceLROnPlateau on val_loss, old default) | 'const_cosine'
+# (lr until lr_const_epochs, then cosine to lr_final in the last epoch; audit 2026-12-09)
+lr_schedule: 'plateau'
+lr_const_epochs: 90
+lr_final: 0.000000316
 loss_fn: 'dice'
 perturbations: 'predictor'  # 'none', 'predictor', 'model', 'both'
 predictor_parameter: 'location'  # 'location', 'concentration', 'location+concentration'

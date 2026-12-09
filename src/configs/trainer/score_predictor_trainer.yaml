@@ -16,5 +16,7 @@ model_checkpoint:
   monitor: 'val_loss'
   mode: 'min'
 logging: True
+# also keep the last epoch (filename tag '_last-') next to the best-val_loss checkpoint
+save_last_ckpt: False
 finetune: False
 enable_train_loss_ckpt: True  # toggle additional train-loss checkpoint

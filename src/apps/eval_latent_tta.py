@@ -397,8 +397,11 @@ def concat_per_step(chunks: List[torch.Tensor]) -> torch.Tensor:
 
 
 def find_score_predictor_checkpoint(
-    base_dir: str, dataset: str, split: str, name: str = "", subdir: str = ""
+    base_dir: str, dataset: str, split: str, name: str = "", subdir: str = "", kind: str = "auto"
 ) -> str:
+    # `kind` picks between the checkpoints of one run (filename tags `_val-` = best val_loss,
+    # `_last-` = last epoch, trainer.save_last_ckpt).  'auto' (default): if the matches contain
+    # both tags, take `_val-`; otherwise the old behaviour (first match in sorted order).
     # `subdir` names the subfolder of pre-trained/score-predictors to search; the post-norm
     # logits variant is the default.  NOTE it used to be *appended* to that default, so
     # passing ++ckpt_subdir=<default> resolved to <default>/<default> and found nothing.
@@ -409,8 +412,15 @@ def find_score_predictor_checkpoint(
         f"{dataset}_{split}_*{name}*.ckpt" if name else f"{dataset}_{split}_*.ckpt",
     )
     matches = sorted(glob.glob(pattern))
+    if kind not in ("auto", "val", "last"):
+        raise ValueError(f"ckpt_kind must be auto, val or last, got {kind!r}")
+    tagged = {t: [m for m in matches if f"_{t}-" in os.path.basename(m)] for t in ("val", "last")}
+    if kind in ("val", "last"):
+        matches = tagged[kind]
+    elif tagged["val"] and tagged["last"]:
+        matches = tagged["val"]
     if not matches:
-        raise FileNotFoundError(f"No score predictor checkpoint matching {pattern}")
+        raise FileNotFoundError(f"No score predictor checkpoint matching {pattern} (kind={kind})")
     if len(matches) > 1:
         print(
             f"[info] {len(matches)} checkpoints matched; using {os.path.basename(matches[0])}"
@@ -441,6 +451,7 @@ def main(cfg):
             split=cfg.data.split,
             name=str(getattr(cfg, "ckpt_name", "") or ""),
             subdir=str(getattr(cfg, "ckpt_subdir", "") or ""),
+            kind=str(getattr(cfg, "ckpt_kind", "auto") or "auto"),
         )
     print(f"[info] score predictor: {os.path.basename(sp_ckpt)}")
     check_loader_version(sp_ckpt, dataset=cfg.data.dataset, legacy_resampling=legacy, what="score predictor")

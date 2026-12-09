@@ -24,7 +24,7 @@ from torch import (
 from datetime import datetime
 from torch.cuda import memory_allocated, empty_cache
 from torch.optim import Adam
-from torch.optim.lr_scheduler import ReduceLROnPlateau
+from torch.optim.lr_scheduler import ReduceLROnPlateau, LambdaLR
 from torch.utils.data.dataloader import default_collate
 from monai.networks.nets import ResNet, EfficientNet
 from monai.networks.layers.factories import Norm
@@ -189,6 +189,20 @@ def get_score_prediction_module_trainer(
 
     callbacks = [val_ckpt]
 
+    # trainer.save_last_ckpt: additionally keep the last epoch (filename tag '_last-').  The
+    # best-val_loss checkpoint above stays the first callback, i.e. trainer.checkpoint_callback,
+    # and the default everywhere.  After epoch 41 val_loss is dominated by the noisy adversarial
+    # NLL (SD 0.24-0.63 even with frozen weights, audit 2026-12-09), so the last epoch is kept
+    # as a second, selection-free reference.
+    if bool(getattr(trainer_cfg, 'save_last_ckpt', False)):
+        callbacks.append(DelayedModelCheckpoint(
+            start_epoch=start_ckpt_epoch,
+            dirpath=base_ckpt_dir,
+            monitor=None,
+            save_top_k=1,
+            filename=filename + '_last-{epoch:02d}'
+        ))
+
     if getattr(trainer_cfg, 'enable_train_loss_ckpt', True):
         train_ckpt = DelayedModelCheckpoint(
             start_epoch=start_ckpt_epoch,
@@ -307,6 +321,9 @@ def get_score_prediction_module(
             concentration_target_log_delta=getattr(model_cfg, 'concentration_target_log_delta', math.log(2.0)),
             concentration_controller_gain=getattr(model_cfg, 'concentration_controller_gain', 0.1),
             min_concentration=getattr(model_cfg, 'min_concentration', 1e-6),
+            lr_schedule=str(getattr(model_cfg, 'lr_schedule', 'plateau')),
+            lr_const_epochs=int(getattr(model_cfg, 'lr_const_epochs', 90)),
+            lr_final=float(getattr(model_cfg, 'lr_final', 3.16e-7)),
             metadata=metadata
         )
 
@@ -329,6 +346,9 @@ def get_score_prediction_module(
             concentration_target_log_delta=getattr(model_cfg, 'concentration_target_log_delta', math.log(2.0)),
             concentration_controller_gain=getattr(model_cfg, 'concentration_controller_gain', 0.1),
             min_concentration=getattr(model_cfg, 'min_concentration', 1e-6),
+            lr_schedule=str(getattr(model_cfg, 'lr_schedule', 'plateau')),
+            lr_const_epochs=int(getattr(model_cfg, 'lr_const_epochs', 90)),
+            lr_final=float(getattr(model_cfg, 'lr_final', 3.16e-7)),
             metadata=metadata
         )
     
@@ -811,6 +831,9 @@ class ScorePredictionWrapperLightningModule(L.LightningModule):
         concentration_target_log_delta: float = math.log(2.0),
         concentration_controller_gain: float = 0.1,
         min_concentration: float = 1e-6,
+        lr_schedule: str = 'plateau',
+        lr_const_epochs: int = 90,
+        lr_final: float = 3.16e-7,
         metadata: Dict[str, OmegaConf] = None,
     ):
         super().__init__()
@@ -821,6 +844,11 @@ class ScorePredictionWrapperLightningModule(L.LightningModule):
         self.loss_fn = loss_fn
         self.lr = lr
         self.patience = patience
+        if lr_schedule not in ('plateau', 'const_cosine'):
+            raise ValueError(f"lr_schedule must be 'plateau' or 'const_cosine', got {lr_schedule!r}")
+        self.lr_schedule = lr_schedule
+        self.lr_const_epochs = int(lr_const_epochs)
+        self.lr_final = float(lr_final)
         
         self.location_target_score_delta = float(location_target_score_delta)
         self.num_classes = num_classes
@@ -1193,6 +1221,8 @@ class ScorePredictionWrapperLightningModule(L.LightningModule):
             for key in regular_keys
         }
         self.log('train_loss', outputs['loss'].mean(), on_epoch=True, prog_bar=True, logger=True)
+        # LR in this epoch (was never logged; the 2026-12-09 audit had to simulate it)
+        self.log('lr', float(self.trainer.optimizers[0].param_groups[0]['lr']), on_epoch=True, logger=True)
 
 
         if self.perturbations != 'none' and self.current_epoch >= self.adversarial_skip_epochs:
@@ -1547,8 +1577,33 @@ class ScorePredictionWrapperLightningModule(L.LightningModule):
         return metrics
     
 
+    def lr_factor(self, epoch: int, max_epochs: int) -> float:
+        """Multiplier of self.lr for the 'const_cosine' schedule in `epoch` (0-based).
+
+        Constant until lr_const_epochs (default 90 = end of adversary ramp + beta decay, i.e.
+        the training objective is stationary only from there on), then cosine from lr to
+        lr_final, reached in the last epoch (max_epochs - 1).
+        """
+        if epoch < self.lr_const_epochs:
+            return 1.0
+        ratio = self.lr_final / self.lr
+        span = max(1, max_epochs - 1 - self.lr_const_epochs)
+        t = min(1.0, (epoch - self.lr_const_epochs) / span)
+        return ratio + (1.0 - ratio) * 0.5 * (1.0 + math.cos(math.pi * t))
+
     def configure_optimizers(self):
         optimizer = Adam(self.wrapper.prediction_head.parameters(), lr=self.lr)
+        if self.lr_schedule == 'const_cosine':
+            # Fixed schedule instead of ReduceLROnPlateau: val_loss changes its definition
+            # during training (adversary from ep 41, ramp to ep 70, beta decay to ep 90) and
+            # its adversarial part is noise-dominated, so the plateau rule cut the LR to its
+            # floor 3.16e-9 by ep 105-183 in every v2 run (audit 2026-12-09).
+            max_epochs = int(self.trainer.max_epochs)
+            scheduler = LambdaLR(optimizer, lambda e: self.lr_factor(e, max_epochs))
+            return {
+                'optimizer': optimizer,
+                'lr_scheduler': {'scheduler': scheduler, 'interval': 'epoch', 'frequency': 1},
+            }
         return {
             'optimizer': optimizer,
             'lr_scheduler': {
