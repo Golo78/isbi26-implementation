@@ -60,7 +60,12 @@ def main(cfg):
     metadata['unet_checkpoint'] = str(ckpt_path)
     metadata['data_split'] = str(cfg.data.split)
     metadata['legacy_resampling'] = bool(getattr(cfg.data, 'legacy_resampling', False))
-    model = get_score_prediction_module(
+    # model.refine_enabled: refinement-space (trajectory) augmentation, model/refine_aug.py
+    if bool(getattr(cfg.model, 'refine_enabled', False)):
+        from model.refine_aug import get_refine_score_prediction_module as module_factory
+    else:
+        module_factory = get_score_prediction_module
+    model = module_factory(
         data_cfg=cfg.data,
         model_cfg=cfg.model,
         unet=unet,
