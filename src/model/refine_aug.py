@@ -37,7 +37,15 @@ so rows of different age share the tensors without breaking the bias correction.
 
 The prediction head runs in EVAL mode (BatchNorm running statistics) for the ascent and for
 the trajectory loss: that is exactly the function the TTA uses, and the BatchNorm running
-statistics are not polluted by the trajectory chunk.  The U-Net is frozen as always.  All
+statistics are not polluted by the trajectory chunk.
+
+`refine_bn` (BatchNorm ablation, 2026-12-10; the default 'eval' is the behaviour above):
+  'eval'   ascent and trajectory loss in eval mode, base loss in train mode (batch stats).
+  'frozen' from refine_start_epoch on, the head's BatchNorm layers stay in eval mode for the base
+           loss too (running stats frozen at their ep-40 values): both losses train the same function.
+  'train'  ascent in eval mode (= the TTA function), trajectory loss in TRAIN mode on the pool
+           concatenated with the clean batch (batch stats over both, running stats updated by both);
+           loss only on the pool rows.  The U-Net is frozen as always.  All
 trajectory forwards run in fp32 (the head divides its input by 1000, so d mu / d gamma
 underflows in fp16, see `run_latent_tta`).
 
@@ -97,6 +105,7 @@ class RefinementAugmentedScoreModule(ScorePredictionWrapperLightningModule):
         refine_drop_min: float = 0.1,
         refine_drop_max: float = 0.6,
         refine_seed: int = 0,
+        refine_bn: str = 'eval',
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -106,6 +115,9 @@ class RefinementAugmentedScoreModule(ScorePredictionWrapperLightningModule):
             raise ValueError(f"refine_degrade must be 'mu_descent' or 'none', got {refine_degrade!r}")
         if not 0 <= refine_drop_min <= refine_drop_max <= 1:
             raise ValueError('need 0 <= refine_drop_min <= refine_drop_max <= 1')
+        if refine_bn not in ('eval', 'frozen', 'train'):
+            raise ValueError(f"refine_bn must be 'eval', 'frozen' or 'train', got {refine_bn!r}")
+        self.refine_bn = refine_bn
         self.refine_sites = [int(s) for s in refine_sites]
         self.refine_pool = int(refine_pool)
         self.refine_horizon = int(refine_horizon)
@@ -127,10 +139,12 @@ class RefinementAugmentedScoreModule(ScorePredictionWrapperLightningModule):
     # adapters and pool state
     # ------------------------------------------------------------------------------
 
-    def _attach(self, device: torch.device, spatial: Sequence[int]) -> None:
+    def _attach(self, device: torch.device, spatial: Sequence[int], extra_rows: int = 0) -> None:
+        # extra_rows: identity rows (log_gamma = beta = 0, never updated) for the clean batch that
+        # refine_bn='train' concatenates after the pool
         sites = resolve_swivels(self.wrapper.model, self.refine_sites)
         self._adapters, self._handles = attach_latent_adapters(
-            self.wrapper, sites, max_batch=self.refine_pool,
+            self.wrapper, sites, max_batch=self.refine_pool + int(extra_rows),
             input_shape=(1, 1, *spatial), device=str(device), placement='post',
         )
         self._adapters_on(False)
@@ -243,13 +257,15 @@ class RefinementAugmentedScoreModule(ScorePredictionWrapperLightningModule):
         b1, b2, eps = 0.9, 0.999, 1e-8
         t = (self._age + 1).to(self._x.device).float().view(-1, 1, 1, 1)
         with torch.no_grad():
+            P = self.refine_pool  # rows >= P (refine_bn='train' only) are identity rows, never updated
             for p, g, m, v in zip(params, grads, self._m, self._v):
-                g = torch.nan_to_num(g.float(), nan=0.0, posinf=0.0, neginf=0.0)
+                g = torch.nan_to_num(g[:P].float(), nan=0.0, posinf=0.0, neginf=0.0)
+                m, v = m[:P], v[:P]
                 m.mul_(b1).add_(g, alpha=1 - b1)
                 v.mul_(b2).addcmul_(g, g, value=1 - b2)
                 m_hat = m / (1 - b1 ** t)
                 v_hat = v / (1 - b2 ** t)
-                p.add_(self.refine_lr * m_hat / (v_hat.sqrt() + eps))  # ascent
+                p[:P].add_(self.refine_lr * m_hat / (v_hat.sqrt() + eps))  # ascent
                 p.requires_grad_(False)
         self._age += 1
 
@@ -265,7 +281,7 @@ class RefinementAugmentedScoreModule(ScorePredictionWrapperLightningModule):
         y = batch['target'].long().clone()
         y[y == -1] = 0
         if not self._adapters:
-            self._attach(x.device, x.shape[-2:])
+            self._attach(x.device, x.shape[-2:], extra_rows=x.size(0) if self.refine_bn == 'train' else 0)
         head = self.wrapper.prediction_head
         head_mode = head.training
         head.eval()  # BatchNorm running statistics, as in the TTA
@@ -277,10 +293,17 @@ class RefinementAugmentedScoreModule(ScorePredictionWrapperLightningModule):
                     self._restart(torch.nonzero(self._age >= self._life).flatten(), x.float(), y)
                 for _ in range(self.refine_steps_per_iter):
                     self._ascent_step()
+                P = self.refine_pool
+                if self.refine_bn == 'train':
+                    head.train()
+                    n_extra = min(x.size(0), self._adapters[0].max_batch - P)
+                    x_in = torch.cat([self._x, x[:n_extra].detach().float()], 0)
+                else:
+                    x_in = self._x
                 self._adapters_on(True)
                 try:
-                    logits = self.wrapper(self._x)
-                    prediction = self.wrapper.prediction
+                    logits = self.wrapper(x_in)[:P]
+                    prediction = self.wrapper.prediction[:P]
                 finally:
                     self._adapters_on(False)
                 mask = (logits > 0).long().detach()
@@ -302,7 +325,14 @@ class RefinementAugmentedScoreModule(ScorePredictionWrapperLightningModule):
         self._log('refine_loss', loss.detach().float().mean().view(1).cpu())
         return loss.mean()
 
+    def _freeze_head_bn(self) -> None:
+        for m in self.wrapper.prediction_head.modules():
+            if isinstance(m, torch.nn.modules.batchnorm._BatchNorm):
+                m.eval()
+
     def training_step(self, batch, batch_idx):
+        if self.refine_bn == 'frozen' and self.refine_active():
+            self._freeze_head_bn()  # every step: Lightning switches back to train() after validation
         base = super().training_step(batch, batch_idx)
         if not self.refine_active():
             return base
@@ -340,7 +370,7 @@ class RefinementAugmentedScoreModule(ScorePredictionWrapperLightningModule):
 REFINE_KEYS = (
     'refine_sites', 'refine_pool', 'refine_horizon', 'refine_steps_per_iter', 'refine_lr',
     'refine_weight', 'refine_start_epoch', 'refine_degrade', 'refine_drop_min',
-    'refine_drop_max', 'refine_seed',
+    'refine_drop_max', 'refine_seed', 'refine_bn',
 )
 
 
