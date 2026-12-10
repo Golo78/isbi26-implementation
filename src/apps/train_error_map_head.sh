@@ -13,6 +13,7 @@ set -euo pipefail
 #   CE_WEIGHT_FP / CE_WEIGHT_FN  class weights (3.5 / 23.0)
 #   ADV_FRAC_FP / ADV_FRAC_FN (0.05 / 0.05), ADV_MIN_PIXELS (20), ADV_SEARCH_STEP (0.25),
 #   ADV_SEARCH_GROWTH (1.25), ADV_SEARCH_MAX_STEPS (18), ADV_OVERSHOOT_CAP (0 = off), LR_MONITOR (val_loss), LOGGING (True)
+#   LR_SCHEDULE (plateau | const_cosine), LR_CONST_EPOCHS (90), LR_FINAL (3.16e-7), SAVE_LAST_CKPT (False)
 #   NAME_OVERRIDE     checkpoint name prefix (default emapdice; e.g. emapce for DICE_WEIGHT=0)
 
 CUDA_DEVICE=${CUDA_DEVICE:-0}
@@ -35,6 +36,10 @@ ADV_SEARCH_GROWTH=${ADV_SEARCH_GROWTH:-1.25}
 ADV_SEARCH_MAX_STEPS=${ADV_SEARCH_MAX_STEPS:-18}
 ADV_OVERSHOOT_CAP=${ADV_OVERSHOOT_CAP:-0.0}
 LR_MONITOR=${LR_MONITOR:-val_loss}
+LR_SCHEDULE=${LR_SCHEDULE:-plateau}      # plateau | const_cosine
+LR_CONST_EPOCHS=${LR_CONST_EPOCHS:-90}
+LR_FINAL=${LR_FINAL:-3.16e-7}
+SAVE_LAST_CKPT=${SAVE_LAST_CKPT:-False}  # True: also keep the last-epoch checkpoint (_last-)
 LOGGING=${LOGGING:-True}
 TRAIN=${TRAIN:-True}
 TEST=${TEST:-True}
@@ -74,12 +79,16 @@ for ITER in $ITERATIONS; do
             ++model.adv_search_max_steps="$ADV_SEARCH_MAX_STEPS" \
             ++model.adv_overshoot_cap="$ADV_OVERSHOOT_CAP" \
             ++model.lr_monitor="$LR_MONITOR" \
+            ++model.lr_schedule="$LR_SCHEDULE" \
+            ++model.lr_const_epochs="$LR_CONST_EPOCHS" \
+            ++model.lr_final="$LR_FINAL" \
             +trainer=score_predictor_trainer \
             ++trainer.limit_train_batches="$N_BATCHES" \
             ++trainer.max_epochs="$N_EPOCHS" \
             ++trainer.ckpt_start_epoch="$CKPT_START_EPOCH" \
             ++trainer.logging="$LOGGING" \
             ++trainer.enable_train_loss_ckpt=False \
+            ++trainer.save_last_ckpt="$SAVE_LAST_CKPT" \
             ++trainer.model_checkpoint.dirpath="$CKPT_DIR" \
             ++trainer.result_dir="$RESULT_DIR"
     done

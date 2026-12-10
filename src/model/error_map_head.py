@@ -46,6 +46,7 @@ checkpointing as for the score predictor / FP/FN heads.
 """
 from __future__ import annotations
 
+import math
 from math import log2
 from typing import Dict, List, Optional, Sequence
 
@@ -55,7 +56,7 @@ import torch.nn.functional as F
 from omegaconf import OmegaConf
 from torch import Tensor, nn
 from torch.optim import Adam
-from torch.optim.lr_scheduler import ReduceLROnPlateau
+from torch.optim.lr_scheduler import ReduceLROnPlateau, LambdaLR
 
 import sys
 sys.path.append('../')
@@ -265,6 +266,9 @@ class ErrorMapLightningModule(GtFracSearchMixin, L.LightningModule):
         adv_search_max_steps: int = 18,
         adv_overshoot_cap: float = 0.0,
         lr_monitor: str = 'val_loss',
+        lr_schedule: str = 'plateau',
+        lr_const_epochs: int = 90,
+        lr_final: float = 3.16e-7,
         thresholds: Sequence[float] = DEFAULT_THRESHOLDS,
         metadata: Optional[Dict] = None,
     ):
@@ -296,6 +300,13 @@ class ErrorMapLightningModule(GtFracSearchMixin, L.LightningModule):
         self.adv_search_max_steps = int(adv_search_max_steps)
         self.adv_overshoot_cap = float(adv_overshoot_cap)
         self.lr_monitor = lr_monitor
+        if lr_schedule not in ('plateau', 'const_cosine'):
+            raise ValueError(f"lr_schedule must be 'plateau' or 'const_cosine', got {lr_schedule!r}")
+        if not 0 < lr_final <= lr:
+            raise ValueError('need 0 < lr_final <= lr')
+        self.lr_schedule = lr_schedule
+        self.lr_const_epochs = int(lr_const_epochs)
+        self.lr_final = float(lr_final)
         self.thresholds = tuple(float(t) for t in thresholds)
         self.metadata = metadata
         self._last_search: Dict[str, Tensor] = {}
@@ -394,6 +405,7 @@ class ErrorMapLightningModule(GtFracSearchMixin, L.LightningModule):
             self.log('train_loss' if key == 'loss' else f'train_{key}', vals.float().mean(),
                      on_epoch=True, prog_bar=key == 'loss', logger=True)
         self.log('effective_step_factor', self.effective_step_factor(), on_epoch=True, logger=True)
+        self.log('lr', float(self.trainer.optimizers[0].param_groups[0]['lr']), on_epoch=True, logger=True)
         mean = lambda k: torch.cat([o[k] for o in outs if k in o]).float().nanmean().item() if k in keys else float('nan')
         line = (f"[epoch {self.current_epoch}] loss clean {mean('loss_clean'):.4f}"
                 f" (ce {mean('ce_clean'):.4f} dice {mean('dice_loss_clean'):.4f}) adv {mean('loss_adv'):.4f}")
@@ -490,8 +502,28 @@ class ErrorMapLightningModule(GtFracSearchMixin, L.LightningModule):
     def predict_step(self, batch, batch_idx, dataloader_idx=0):
         return self.eval_step(batch, adversarial=False)
 
+    def lr_factor(self, epoch: int, max_epochs: int) -> float:
+        """'const_cosine' (as the score predictor, audit 2026-12-09): constant until lr_const_epochs,
+        then cosine from lr to lr_final, reached in the last epoch."""
+        if epoch < self.lr_const_epochs:
+            return 1.0
+        ratio = self.lr_final / self.lr
+        span = max(1, max_epochs - 1 - self.lr_const_epochs)
+        t = min(1.0, (epoch - self.lr_const_epochs) / span)
+        return ratio + (1.0 - ratio) * 0.5 * (1.0 + math.cos(math.pi * t))
+
     def configure_optimizers(self):
         optimizer = Adam(self.wrapper.prediction_head.parameters(), lr=self.lr)
+        if self.lr_schedule == 'const_cosine':
+            max_epochs = int(self.trainer.max_epochs)
+            return {
+                'optimizer': optimizer,
+                'lr_scheduler': {
+                    'scheduler': LambdaLR(optimizer, lambda e: self.lr_factor(e, max_epochs)),
+                    'interval': 'epoch',
+                    'frequency': 1,
+                },
+            }
         return {
             'optimizer': optimizer,
             'lr_scheduler': {
@@ -598,6 +630,9 @@ def get_error_map_module(data_cfg, model_cfg, unet: nn.Module, metadata: Optiona
         adv_search_max_steps=int(model_cfg.adv_search_max_steps),
         adv_overshoot_cap=float(getattr(model_cfg, 'adv_overshoot_cap', 0.0)),
         lr_monitor=str(getattr(model_cfg, 'lr_monitor', 'val_loss')),
+        lr_schedule=str(getattr(model_cfg, 'lr_schedule', 'plateau')),
+        lr_const_epochs=int(getattr(model_cfg, 'lr_const_epochs', 90)),
+        lr_final=float(getattr(model_cfg, 'lr_final', 3.16e-7)),
         metadata=metadata,
     )
     if ckpt is None:

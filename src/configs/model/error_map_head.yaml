@@ -14,6 +14,9 @@ min_channels: 16
 lr: 0.0000316
 patience: 20
 lr_monitor: val_loss           # as the score predictor (val_loss | val_loss_clean)
+lr_schedule: plateau           # plateau (ReduceLROnPlateau on lr_monitor) | const_cosine (audit 2026-12-09)
+lr_const_epochs: 90            # const_cosine: constant lr until this epoch, then cosine to lr_final
+lr_final: 0.000000316
 
 # loss = weighted CE + dice_weight * (1 - softDice(g_hat, g))
 # weights: sqrt of the inverse error frequency in its region (3T->1.5T clean training images:
